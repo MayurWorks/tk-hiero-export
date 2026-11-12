@@ -78,3 +78,41 @@ Hiero menu → **SlateX: Ingest EXR Plates...**
 3. With *Ingest automatically* on (setting `ingest_auto_start`), rows without errors start straight away. Missing Shots/Sequences are created by the normal ingest. Red rows are held back; fix the name in the table and they re-check.
 
 The panel builds one Hiero timeline per ShotGrid Sequence (bin "Ingest <date time>") and runs the same ingest as "Ingest Active Sequence", so the gate, plate publish, report and Note are identical. Settings: `ingest_auto_start`, `ingest_sequence_rules`, `ingest_strip_suffix`, `ingest_browse_root`.
+
+## Plate QC, cut lists and headless ingest
+
+### Plate QC
+Runs on every plate added to the ingest panel (in the background; the **QC** column fills in) and in
+`sx-ingest`. Reads only file sizes, EXR headers and offset tables, so it is quick even on 4K plates.
+
+| Level | Finds |
+|---|---|
+| error (the plate is not ingested) | a frame cut short (interrupted copy or render), an unreadable frame, resolution or pixel aspect changing inside the plate, no R/G/B channels |
+| warning | frames far smaller than the rest (black or damaged), a frame identical to the one before (held or duplicated), channels or compression changing, plate fps not the project's |
+| note | first frame not 1001, overscan, source timecode, size not the project format |
+
+Settings: `ingest_qc` (on), `ingest_expected_first_frame` (1001). Missing and empty frames are reported by the ingest checks, as before.
+
+### Editorial cut lists
+**Load cut list...** in the panel (or drop the file on it), or `sx-ingest run --cut`. Reads CMX3600 **EDL**
+(Avid, Resolve, Premiere), **FCP 7 XML** (Premiere / Resolve "XML"), **FCPX XML** and **OTIO**.
+
+- **Shot names:** each event's shot is found in its locator, clip name, file name or reel, using the studio's shot-code pattern or a Shot that already exists in ShotGrid.
+- **Cut range:** set from the plate's own **EXR timecode** when it has one, else from the handles (`ingest_default_handles`, or the sheet's Handles). A plate shorter than the cut is an error.
+- **What gets set:** cut in/out and **cut order** on the Shot. A Shot whose range changed is **re-cut**, and the report says so. A new **Cut revision** is named after the list, with CutItems in edit order and record frames and timecodes.
+- **Shots without a plate:** shots in the edit that aren't in the table are looked for under `ingest_plate_roots` (folders separated by `:`) and the last folder you added. The ones still not found are listed.
+- **Sheet instead of a cut list:** a sheet can carry `Cut In`, `Cut Out` and `Cut Order` columns instead.
+
+### Headless ingest: `bin/sx-ingest`
+The panel's fast ingest without Hiero. It uses the same code (`ingest_service.py`) and the same settings, read from the project's configuration.
+
+    sx-ingest run   --project storm --sheet shots.xlsx [--cut cut_v012.edl] [--plates DIR ...] [--dry-run]
+    sx-ingest watch /OSMOR/jobs/SlateX/ingest_dropbox/storm --project storm --sg-env ~/.sx/ingest.env
+    sx-ingest qc    /OSMOR/.../STRM_E1_0010          # QC only, no ShotGrid
+    sx-ingest cut   cut_v012.edl                    # what a cut list holds, no ShotGrid
+
+- **Login:** a script-key file (`--sg-env`, with `SHOTGRID_URL`, `SCRIPT_NAME`, `SHOTGRID_API_KEY` and optionally `SHOTGRID_HTTP_PROXY`). Without it, sx-ingest uses whoever is logged in to ShotGrid Desktop on that machine. A watch folder on a server needs the script key.
+- **tk-core:** `--core`, or `$SX_TK_CORE`, or the newest core Desktop has cached under `~/.shotgun`, or the shared bundle cache.
+- **Report:** every run writes `ingest_report.html` and `ingest_report.json`, by default to `~/.shotgun/logs/sx_ingest/<time>/`. The panel's **Open report** button shows the same report for the last panel ingest.
+- **Exit codes:** 0 when everything was ingested, 2 when some plates were not, 1 on error.
+- **Watch folder:** drop `name.csv` / `name.xlsx` and/or `name.edl` (the same name means they go together). After `--settle` seconds without changes they are ingested, then moved with their report to `_done/` (everything ingested) or `_failed/` (something wasn't, or the run crashed: see `error.txt`). Only one watcher can run per folder. `resources/sx-ingest-watch.service` runs it as a systemd service.
