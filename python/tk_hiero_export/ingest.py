@@ -22,11 +22,13 @@ import traceback
 try:
     from . import ingest_checks as checks
     from . import ingest_options as options_mod
+    from . import ingest_register as register
     from . import ingest_session as sessions
     from . import plate_repair as repair
 except ImportError:  # unit tests load the files directly
     import ingest_checks as checks
     import ingest_options as options_mod
+    import ingest_register as register
     import ingest_session as sessions
     import plate_repair as repair
 
@@ -157,6 +159,18 @@ def load_choices(app):
         "templates": sorted(t["code"] for t in templates if t.get("code")),
         "cut_types": _valid_values(app, "Cut", "sg_cut_type"),
     }
+
+
+def make_registrar(app):
+    """A Registrar for "register in place" (no copy, no Hiero export)."""
+    import sgtk
+
+    return register.Registrar(
+        app.shotgun, app.sgtk, sgtk, app.context.project,
+        app.get_setting("exr_plate_published_file_type"),
+        default_template=app.get_setting("default_task_template"),
+        logger=app.logger,
+    )
 
 
 def settings_from_app(app):

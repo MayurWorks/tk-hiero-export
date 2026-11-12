@@ -16,9 +16,11 @@ import time
 from sgtk.platform.qt import QtCore, QtGui
 
 try:
-    from . import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
+    from . import (ingest, ingest_naming, ingest_options, ingest_plan, ingest_register,
+                   ingest_scan, ingest_timeline)
 except ImportError:  # pragma: no cover - tests load the modules flat
-    import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
+    import ingest, ingest_naming, ingest_options, ingest_plan, ingest_register, ingest_scan, \
+        ingest_timeline
 
 COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",
            "Notes / result"]
@@ -206,6 +208,13 @@ class IngestPanel(QtGui.QWidget):
         self._cut_type = QtGui.QComboBox()
         self._cut_type.addItems([PRESET] + self._choices["cut_types"])
         self._set_combo(self._cut_type, p.get("cut_type", ""))
+        self._in_place = QtGui.QCheckBox("Register in place (no copy)")
+        self._in_place.setToolTip(
+            "Create/match Shots and register the plates where they are as Plate "
+            "publishes. No Hiero export, no copy. Handles / start frame / cut type "
+            "do not apply.")
+        self._in_place.setChecked(
+            p.get("in_place", bool(self._app.get_setting("ingest_register_in_place")), bool))
         self._dry_run = QtGui.QCheckBox("Dry run (preview only)")
         self._dry_run.setChecked(p.get("dry_run", bool(self._app.get_setting("ingest_dry_run")), bool))
         self._auto = QtGui.QCheckBox("Ingest when plates are added")
@@ -217,7 +226,8 @@ class IngestPanel(QtGui.QWidget):
         self._go.clicked.connect(self.start)
         bar = QtGui.QHBoxLayout()
         for w in (self._handles_on, self._handles, self._start_on, self._start,
-                  QtGui.QLabel("Cut type"), self._cut_type, self._dry_run, self._auto):
+                  QtGui.QLabel("Cut type"), self._cut_type, self._in_place, self._dry_run,
+                  self._auto):
             bar.addWidget(w)
         bar.addStretch(1)
         bar.addWidget(clear)
@@ -264,6 +274,7 @@ class IngestPanel(QtGui.QWidget):
         p.set("start", self._start.value())
         p.set("cut_type", self._combo_value(self._cut_type))
         p.set("dry_run", self._dry_run.isChecked())
+        p.set("in_place", self._in_place.isChecked())
 
     # -- input ------------------------------------------------------------------
     def dragEnterEvent(self, event):
@@ -447,6 +458,9 @@ class IngestPanel(QtGui.QWidget):
         if options.dry_run:
             self._preview(todo, options)
             return
+        if self._in_place.isChecked():
+            self._register_in_place(todo)
+            return
 
         self._running = True
         self._go.setEnabled(False)
@@ -478,11 +492,32 @@ class IngestPanel(QtGui.QWidget):
         self._timer.start()
         self._say("ingest started for %d plate(s)" % len(self._todo))
 
+    def _register_in_place(self, todo):
+        """Register plates where they are: a few ShotGrid writes per plate."""
+        self._running = True
+        self._go.setEnabled(False)
+        self._progress.setRange(0, len(todo))
+        ok = 0
+        try:
+            registrar = ingest.make_registrar(self._app)
+            for n, it in enumerate(todo, 1):
+                good, message = registrar.register(it)
+                ok += good
+                self._results[id(it)] = ("ok: " if good else "") + message
+                self._progress.setValue(n)
+                QtGui.QApplication.processEvents()  # keep the panel painting
+        except Exception as exc:
+            self._say("register in place stopped: %s" % exc)
+        finally:
+            self._finish("registered in place: %d ok, %d failed" % (ok, len(todo) - ok))
+
     def _preview(self, todo, options):
         for it in self._items:
             self._results.pop(id(it), None)
+        in_place = self._in_place.isChecked()
         for it in todo:
-            self._results[id(it)] = "dry run: " + ingest_options.describe(it, options)
+            self._results[id(it)] = "dry run: " + (
+                ingest_register.describe(it) if in_place else ingest_options.describe(it, options))
         new_shots = sum(1 for i in todo if i.status != ingest_plan.EXISTS)
         new_seqs = len(set(i.sequence_code for i in todo
                            if i.status == ingest_plan.NEW_SHOT_AND_SEQUENCE))

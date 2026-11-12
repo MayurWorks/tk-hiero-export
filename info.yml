@@ -38,6 +38,14 @@ configuration:
                      choice is remembered and wins over this.
         default_value: ""
 
+    ingest_register_in_place:
+        type: bool
+        description: Start the panel with "Register in place" ticked. Plates are then
+                     registered where they already are (Shot/Sequence created or
+                     matched, Plate PublishedFile on the files as they sit) - no Hiero
+                     export, no copy. Only for plates already in their final location.
+        default_value: false
+
     ingest_dry_run:
         type: bool
         description: Start the panel with "Dry run" ticked, so Ingest only shows what
