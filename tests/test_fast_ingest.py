@@ -198,7 +198,7 @@ def test_job_has_slate_frame_and_slate_values(mods, tmp_path, run):
     assert job["shot"] == "STRM_E6_1450" and job["sequence"] == "EP_6"
     nk = open(job["nk"]).read()
     assert 'file "%s"' % job["mov"] in nk
-    assert "first_frame 1000" in nk and "which {{\"frame < 1001\"}}" in nk
+    assert "first_frame 1000" in nk and "disable {{frame>=1001}}" in nk
     assert "SUBMITTING FOR  Plate ingest" in nk and "__" not in nk.replace("__init__", "")
 
 
@@ -243,7 +243,7 @@ def test_incomplete_plate_fails_only_that_row(mods, tmp_path, run):
 def test_template_tokens_and_hash_patterns(mods):
     assert mods.job.nuke_pattern("/a/b.####.exr") == "/a/b.%04d.exr"
     assert mods.job.fill("__SHOT__ __UNKNOWN__ __FIRST__", {"SHOT": 'a"b', "FIRST": 1001}) == \
-        'a\\"b __UNKNOWN__ 1001'
+        'a\\"b  1001'
     with pytest.raises(ValueError):
         mods.job.make_job(shot="x")
 

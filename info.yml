@@ -68,8 +68,11 @@ configuration:
                      __SLATE_FRAME__ __FPS__ __SHOT__ __SEQUENCE__ __PROJECT__
                      __VERSION__ __SCOPE__ __SUBMITTING_FOR__ __FRAMES__ __HANDLES__
                      __RESOLUTION__ __DATE__ __ARTIST__ __READ_COLORSPACE__
-                     __WRITE_COLORSPACE__ __OCIO_CONFIG__ (see review_job.py). Its
-                     Write node must be named ReviewWrite. Empty = the built-in one."
+                     __WRITE_COLORSPACE__ __OCIO_CONFIG__ (see review_job.py), plus
+                     one per shot-sheet column (Vendor -> __VENDOR__, Episode ->
+                     __EPISODE__, Lens Info -> __LENS_INFO__). A token with no value
+                     is left empty. Its Write node must be named ReviewWrite. Empty =
+                     the built-in one."
         default_value: ""
 
     review_ocio_config:

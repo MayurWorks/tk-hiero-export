@@ -170,7 +170,8 @@ class FastIngest(object):
         creates, updates, owners = [], [], []
         for r in results:
             it = r.item
-            cut = cut_fields(it.sequence.first, it.sequence.last, handles)
+            item_handles = handles if it.handles is None else it.handles
+            cut = cut_fields(it.sequence.first, it.sequence.last, item_handles)
             shot = shots.get(it.shot_code)
             if shot is None:
                 data = {"project": self.project, "code": it.shot_code,
@@ -182,6 +183,8 @@ class FastIngest(object):
                     data["task_template"] = {"type": "TaskTemplate", "id": template["id"]}
                 if it.shot_status:
                     data[STATUS_FIELD] = it.shot_status
+                if it.scope and scope_field:
+                    data[scope_field] = it.scope
                 shots[it.shot_code] = dict(data, id=None, _pending=True)
                 creates.append({"request_type": "create", "entity_type": "Shot",
                                 "data": data, "return_fields": fields})
@@ -198,6 +201,9 @@ class FastIngest(object):
                 shot.update(cut)
             if it.shot_status:
                 update[STATUS_FIELD] = it.shot_status
+            if it.scope and scope_field and shot.get(scope_field) != it.scope:
+                update[scope_field] = it.scope  # the sheet is the latest word
+                shot[scope_field] = it.scope
             if update and not shot.get("_queued"):
                 shot["_queued"] = True
                 updates.append({"request_type": "update", "entity_type": "Shot",
@@ -342,9 +348,11 @@ class FastIngest(object):
             cut_out=r.cut[1] if r.cut[1] is not None else last,
             mov=mov, nk=os.path.splitext(mov)[0] + ".nk",
             project=self.project_name, sequence=sequence.get("name") or it.sequence_code,
-            scope=shot.get(scope_field) if scope_field else None,
-            submitting_for=self.config.get("submitting_for"),
-            artist=self.config.get("artist"), handles=self.config.get("handles") or 0,
+            scope=it.scope or (shot.get(scope_field) if scope_field else None),
+            submitting_for=it.slate.get("SUBMITTING_FOR") or self.config.get("submitting_for"),
+            artist=self.config.get("artist"),
+            handles=(self.config.get("handles") or 0) if it.handles is None else it.handles,
+            slate=dict(it.slate),
             width=header.get("width"), height=header.get("height"),
             fps=review.get("fps") or header.get("fps") or 24,
             ocio_config=review.get("ocio_config"),
@@ -405,6 +413,9 @@ def describe(item, options, where):
         item.sequence.count, where)
     if item.shot_status:
         what += ", status %s" % item.shot_status
-    if options.handles:
-        what += ", handles %d" % options.handles
+    handles = options.handles if item.handles is None else item.handles
+    if handles:
+        what += ", handles %d" % handles
+    if item.scope:
+        what += ", scope: %s" % (item.scope if len(item.scope) <= 40 else item.scope[:37] + "...")
     return what

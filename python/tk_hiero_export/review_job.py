@@ -4,7 +4,10 @@
 #
 # The review MOV of a fast ingest: one Nuke script per plate that renders a
 # slate frame (the frame before the plate) followed by the plate, reformatted
-# to HD, to an H.264 MOV. The script comes from a template .nk with __TOKEN__
+# to HD, to an H.264 MOV. The built-in slate is one straight node chain (no
+# multi-input wiring): the slate nodes are disabled from the plate's first
+# frame on. Every shot-sheet column is a token too (Vendor -> __VENDOR__);
+# a token with no value becomes empty. The script comes from a template .nk with __TOKEN__
 # placeholders (review_template_nk), or the built-in one below. Studios
 # replace the template with their own slate: build it in Nuke, put the tokens
 # in, save it - every knob in it is then known to be valid for their Nuke.
@@ -36,21 +39,6 @@ DEFAULT_TEMPLATE = r"""Root {
  colorManagement __COLOR_MANAGEMENT__
  OCIO_config __OCIO_CONFIG__
 }
-Constant {
- inputs 0
- channels rgb
- color {0.02 0.02 0.02 1}
- format "1920 1080 0 0 1920 1080 1 HD_1080"
- name SlateBG
-}
-Text2 {
- message "__PROJECT__   |   __SEQUENCE__   |   __SHOT__\n\nVERSION         __VERSION__\nPLATE           __PLATE_NAME__\nFRAMES          __FRAMES__\nHANDLES         __HANDLES__\nRESOLUTION      __RESOLUTION__   @ __FPS__ fps\nSUBMITTING FOR  __SUBMITTING_FOR__\n\nSCOPE OF WORK\n__SCOPE__\n\n__DATE__   __ARTIST__"
- box {120 80 1800 1000}
- xjustify left
- yjustify top
- global_font_scale 0.42
- name SlateText
-}
 Read {
  inputs 0
  file "__PLATE__"
@@ -69,10 +57,20 @@ Reformat {
  black_outside true
  name ToHD
 }
-Switch {
- inputs 2
- which {{"frame < __FIRST__"}}
- name SlateSwitch
+Rectangle {
+ area {0 0 1920 1080}
+ color {0.015 0.015 0.015 1}
+ disable {{frame>=__FIRST__}}
+ name SlateBG
+}
+Text2 {
+ message "SHOW            __PROJECT__\nEPISODE         __EPISODE__\nSHOT            __SHOT__\nVERSION         __VERSION__\nSUBMITTING FOR  __SUBMITTING_FOR__\n\nSCOPE OF WORK   __SCOPE__\nNOTES           __NOTES__\n\nFRAMES          __FRAMES__   DURATION __FRAME_COUNT__\nCUT             __CUT_IN__-__CUT_OUT__   HANDLES __HANDLES__\nRESOLUTION      __RESOLUTION__   FPS __FPS__\nCOLOR           __READ_COLORSPACE__ > __WRITE_COLORSPACE__\n\nVENDOR          __VENDOR__\nARTIST          __ARTIST__\nDATE            __DATE__"
+ box {100 60 1820 1020}
+ xjustify left
+ yjustify top
+ global_font_scale 0.36
+ disable {{frame>=__FIRST__}}
+ name SlateText
 }
 Write {
  file "__MOV__"
@@ -98,17 +96,15 @@ def nk_text(value):
 
 
 def fill(template, values):
-    """The template with every __TOKEN__ replaced. Unknown tokens are left as
-    they are (a studio template may use __TOKEN__ text of its own)."""
+    """The template with every __TOKEN__ replaced; one with no value becomes
+    empty, so a slate never shows a raw __TOKEN__."""
 
     def replace(match):
         name = match.group(1)
-        if name not in values:
-            return match.group(0)
-        value = values[name]
-        if name in TEXT_TOKENS:
-            return nk_text(value)
-        return "" if value is None else str(value)
+        value = values.get(name)
+        if name in RAW_TOKENS:
+            return "" if value is None else str(value)
+        return nk_text(value)
 
     return TOKEN_RE.sub(replace, template)
 
@@ -135,7 +131,11 @@ def slate_values(job):
     handles = job.get("handles") or 0
     width, height = job.get("width"), job.get("height")
     resolution = "%sx%s" % (width, height) if width and height else "-"
-    return {
+    values = {}
+    for name, value in (job.get("slate") or {}).items():  # shot sheet columns
+        if name not in RAW_TOKENS:
+            values[name] = value
+    values.update({
         "PROJECT": job.get("project") or "",
         "SEQUENCE": job.get("sequence") or "",
         "SHOT": job["shot"],
@@ -144,8 +144,7 @@ def slate_values(job):
         "SUBMITTING_FOR": job.get("submitting_for") or "",
         "DATE": job.get("date") or datetime.date.today().isoformat(),
         "ARTIST": job.get("artist") or "",
-        "FRAMES": "%d-%d (%d)   cut %d-%d" % (first, last, last - first + 1,
-                                              job["cut_in"], job["cut_out"]),
+        "FRAMES": "%d-%d" % (first, last),
         "HANDLES": str(handles),
         "RESOLUTION": resolution,
         "PLATE_NAME": os.path.basename(job["plate"]),
@@ -165,7 +164,11 @@ def slate_values(job):
         "COLOR_MANAGEMENT": "OCIO" if job.get("ocio_config") != "nuke-default" else "Nuke",
         "WIDTH": width or "",
         "HEIGHT": height or "",
-    }
+    })
+    for name in ("SCOPE", "SUBMITTING_FOR"):  # a sheet value wins over a default
+        if (job.get("slate") or {}).get(name):
+            values[name] = job["slate"][name]
+    return values
 
 
 def make_job(**fields):
@@ -173,7 +176,7 @@ def make_job(**fields):
     A job dict. Required: version_id, shot_id, shot, version_code, plate,
     first, last, cut_in, cut_out, mov, nk. Optional: project, sequence, scope,
     submitting_for, artist, handles, width, height, fps, ocio_config,
-    read_colorspace, write_colorspace, status.
+    read_colorspace, write_colorspace, status, slate (extra text tokens).
     """
     required = ("version_id", "shot_id", "shot", "version_code", "plate", "first", "last",
                 "cut_in", "cut_out", "mov", "nk")

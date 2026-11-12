@@ -43,10 +43,15 @@ class PlanItem(object):
         self.enabled = True
         self.shot_status = None         # ShotGrid status code to set, None = leave
         self.task_template = None       # TaskTemplate code, None = app default
+        self.handles = None             # frames of handle (shot sheet), None = run-wide
+        self.scope = None               # scope of work (shot sheet) -> Shot + slate
+        self.slate = {}                 # extra slate tokens (shot sheet columns)
+        self.sheet_errors = []          # shot sheet values ShotGrid would refuse
 
     @property
     def errors(self):
-        return self.own_errors + [f.message for f in self.findings if f.level == "error"]
+        return self.own_errors + self.sheet_errors + [
+            f.message for f in self.findings if f.level == "error"]
 
     @property
     def notes(self):

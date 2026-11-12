@@ -19,10 +19,10 @@ from sgtk.platform.qt import QtCore, QtGui
 
 try:
     from . import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
-    from . import fast_ingest, review_dispatch, review_job
+    from . import fast_ingest, ingest_sheet, review_dispatch, review_job
 except ImportError:  # pragma: no cover - tests load the modules flat
     import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
-    import fast_ingest, review_dispatch, review_job
+    import fast_ingest, ingest_sheet, review_dispatch, review_job
 
 COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",
            "Notes / result"]
@@ -36,6 +36,7 @@ POLL_TIMEOUT_S = 15 * 60
 MOV_WATCH_S = 3 * 60 * 60   # how long the panel keeps showing MOV progress
 MOV_DONE = ("done", "failed")
 SETTINGS_ORG, SETTINGS_APP = "SlateX", "tk-hiero-export-ingest"
+SHEET_EXTENSIONS = (".csv", ".xlsx", ".xlsm")
 
 
 class ChoiceDelegate(QtGui.QStyledItemDelegate):
@@ -135,9 +136,16 @@ class IngestPanel(QtGui.QWidget):
         add_sel.clicked.connect(self._add_selected)
         add_dir = QtGui.QPushButton("Add folder...")
         add_dir.clicked.connect(self._add_folder)
+        add_sheet = QtGui.QPushButton("Load shot sheet...")
+        add_sheet.setToolTip(
+            "A .csv or .xlsx with one row per shot: Shot and Plate columns, plus "
+            "Sequence, Scope of Work, Submitting For, Status, Task Template, Handles "
+            "and any slate columns (Episode, Vendor, Notes...).")
+        add_sheet.clicked.connect(self._pick_sheet)
         row = QtGui.QHBoxLayout()
         row.addWidget(add_sel)
         row.addWidget(add_dir)
+        row.addWidget(add_sheet)
         left = QtGui.QVBoxLayout()
         left.addWidget(QtGui.QLabel("EXR files / folders (drag & drop works too)"))
         left.addWidget(self._tree)
@@ -287,7 +295,79 @@ class IngestPanel(QtGui.QWidget):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
-        self.add_paths([u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()])
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        sheets = [p for p in paths if p.lower().endswith(SHEET_EXTENSIONS)]
+        for sheet in sheets:
+            self.load_sheet(sheet)
+        self.add_paths([p for p in paths if p not in sheets])
+
+    def _check_choices(self, items):
+        """Statuses and task templates ShotGrid does not have stop the row
+        (one bad value would fail the whole batch of new Shots)."""
+        statuses, templates = self._choices["statuses"], self._choices["templates"]
+        for it in items:
+            it.sheet_errors = []
+            if it.shot_status and statuses and it.shot_status not in statuses:
+                it.sheet_errors.append("status '%s' is not a ShotGrid Shot status" % it.shot_status)
+            if it.task_template and templates and it.task_template not in templates:
+                it.sheet_errors.append("task template '%s' not found" % it.task_template)
+            if it.sheet_errors:
+                it.status = ingest_plan.PROBLEM
+
+    def _pick_sheet(self):
+        start = self._prefs.get("last_sheet_folder", "") or self._prefs.get("last_folder", "") or ""
+        path = QtGui.QFileDialog.getOpenFileName(
+            self, "Load shot sheet", start, "Shot sheets (*.csv *.xlsx *.xlsm)")
+        path = path[0] if isinstance(path, (tuple, list)) else path
+        if path:
+            self._prefs.set("last_sheet_folder", os.path.dirname(path))
+            self.load_sheet(path)
+
+    def load_sheet(self, path):
+        """One row per shot from a .csv / .xlsx: the plate, the names, the
+        status / template / handles and the slate details."""
+        try:
+            rows, problems = ingest_sheet.load(path, ingest_scan.find_sequences)
+        except Exception as exc:
+            self._say("shot sheet %s not read: %s" % (os.path.basename(path), exc))
+            return
+        for line in problems:
+            self._say("sheet: " + line)
+        known = set(i.sequence.pattern for i in self._items)
+        rows = [r for r in rows if r.sequence.pattern not in known]
+        if not rows:
+            self._say("shot sheet %s: nothing new to add" % os.path.basename(path))
+            return
+        try:
+            planner = self._make_planner()
+        except Exception as exc:
+            self._say("cannot reach ShotGrid: %s" % exc)
+            return
+        self._planner = planner
+        items = planner.build([r.sequence for r in rows])
+        bulk_status = self._combo_value(self._bulk_status) or None
+        bulk_template = self._combo_value(self._bulk_template) or None
+        for item, row in zip(items, rows):
+            f = row.fields
+            planner.evaluate(item, shot_code=f["shot"], sequence_code=f.get("sequence") or None)
+            item.shot_status = f.get("status") or bulk_status
+            item.task_template = f.get("task_template") or bulk_template
+            item.handles = ingest_sheet.parse_handles(f.get("handles"))
+            item.scope = f.get("scope") or None
+            item.slate = dict(row.slate)
+            item.source = "sheet row %d" % row.number
+            if f.get("handles") and item.handles is None:
+                item.own_notes.append("handles '%s' is not a number, run-wide handles used"
+                                      % f["handles"])
+        self._items.extend(items)
+        self._check_choices(items)
+        planner.evaluate_all(self._items)
+        self._refresh()
+        self._say("shot sheet %s: %d shot(s) added%s" % (
+            os.path.basename(path), len(items),
+            ", %d row(s) skipped" % len(problems) if problems else ""))
+        if self._auto.isChecked():
+            QtCore.QTimer.singleShot(0, self.start)
 
     def _add_selected(self):
         paths = [self._model.filePath(i) for i in self._tree.selectionModel().selectedRows(0)]
@@ -413,11 +493,14 @@ class IngestPanel(QtGui.QWidget):
         if c == C_USE:
             it.enabled = cell.checkState() == QtCore.Qt.Checked
             return
-        if c == C_STATUS:
-            it.shot_status = cell.text() or None
-            return
-        if c == C_TEMPLATE:
-            it.task_template = cell.text() or None
+        if c in (C_STATUS, C_TEMPLATE):
+            if c == C_STATUS:
+                it.shot_status = cell.text() or None
+            else:
+                it.task_template = cell.text() or None
+            self._check_choices([it])
+            self._planner.evaluate_all(self._items)
+            QtCore.QTimer.singleShot(0, self._refresh)
             return
         if c == C_SHOT:
             self._planner.evaluate(it, shot_code=cell.text())
@@ -446,6 +529,9 @@ class IngestPanel(QtGui.QWidget):
         template = self._combo_value(self._bulk_template) or None
         for it in targets:
             it.shot_status, it.task_template = status, template
+        self._check_choices(targets)
+        if self._planner:
+            self._planner.evaluate_all(self._items)
         self._refresh()
         self._say("status %s, task template %s on %d row(s)" % (
             status or "kept", template or "app default", len(targets)))
