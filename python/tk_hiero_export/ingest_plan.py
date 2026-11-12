@@ -41,6 +41,8 @@ class PlanItem(object):
         self.own_notes = []
         self.status = PROBLEM
         self.enabled = True
+        self.shot_status = None         # ShotGrid status code to set, None = leave
+        self.task_template = None       # TaskTemplate code, None = app default
 
     @property
     def errors(self):

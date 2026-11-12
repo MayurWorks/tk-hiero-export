@@ -21,10 +21,12 @@ import traceback
 
 try:
     from . import ingest_checks as checks
+    from . import ingest_options as options_mod
     from . import ingest_session as sessions
     from . import plate_repair as repair
 except ImportError:  # unit tests load the files directly
     import ingest_checks as checks
+    import ingest_options as options_mod
     import ingest_session as sessions
     import plate_repair as repair
 
@@ -118,6 +120,27 @@ def load_sequences(app):
     """Codes of every Sequence already in this project."""
     rows = app.shotgun.find("Sequence", [["project", "is", app.context.project]], ["code"])
     return set(r["code"] for r in rows)
+
+
+def _valid_values(app, entity_type, field):
+    """The list values of a ShotGrid status/list field; [] when it has none."""
+    try:
+        schema = app.shotgun.schema_field_read(entity_type, field)
+        return list(schema[field]["properties"]["valid_values"]["value"])
+    except Exception as exc:
+        app.log_debug("No valid values for %s.%s: %s" % (entity_type, field, exc))
+        return []
+
+
+def load_choices(app):
+    """What the panel's dropdowns offer: Shot statuses, Shot task templates and
+    Cut types, as ShotGrid has them."""
+    templates = app.shotgun.find("TaskTemplate", [["entity_type", "is", "Shot"]], ["code"])
+    return {
+        "statuses": _valid_values(app, "Shot", "sg_status_list"),
+        "templates": sorted(t["code"] for t in templates if t.get("code")),
+        "cut_types": _valid_values(app, "Cut", "sg_cut_type"),
+    }
 
 
 def settings_from_app(app):
@@ -440,17 +463,30 @@ def ensure_preset(app):
     return preset
 
 
-def run_ingest(app, hiero_sequences):
+def run_ingest(app, hiero_sequences, items=None, options=None):
     """Run the ingest preset on one or more Hiero sequences, no export dialog.
     The gate runs inside ShotgunShotProcessor.startProcessing, so a bad
-    timeline is stopped there with a readable report. True if it was started."""
+    timeline is stopped there with a readable report. ``items`` (plan items
+    from the panel) add their status / task template tag mappings to the
+    preset; ``options`` (ingest_options.RunOptions) apply run-wide adjustments
+    for this run only. True if it was started."""
     preset = ensure_preset(app)
     if preset is None:
         return False
+    properties = preset.properties()
+    if items:
+        sg_properties = properties.setdefault(options_mod.SG_PROPERTIES, {})
+        for tag, value in options_mod.ensure_tag_maps(sg_properties, items):
+            app.log_info("Ingest preset: tag '%s' -> %s" % (tag, value))
     app.log_info("Ingesting %s with preset '%s'" % (
         ", ".join("'%s'" % s.name() for s in hiero_sequences), preset.name()))
     try:
-        execute_processor(preset, list(hiero_sequences))
+        with options_mod.run_overrides(
+            properties, options or options_mod.RunOptions(), app.log_warning
+        ) as changed:
+            if changed:
+                app.log_info("Ingest adjustments for this run: %s" % ", ".join(changed))
+            execute_processor(preset, list(hiero_sequences))
     except Exception as exc:
         app.log_error("Ingest failed: %s" % exc)
         _show_message(app, "Ingest failed", str(exc), level="critical")

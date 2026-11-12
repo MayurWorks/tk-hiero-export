@@ -2,40 +2,114 @@
 #
 # Copyright (c) 2026 SlateX
 #
-# "SlateX: Ingest EXR Plates" - a panel inside Hiero. Pick EXR sequences from
-# the file browser (or drop them in); each one is matched to a ShotGrid Shot
-# and Sequence, missing ones are created by the normal ingest, and the plates
-# are published. The ingest rules/gate are the same ones the export uses.
+# "SlateX: Ingest EXR Plates" - the whole ingest in one Hiero panel. Pick EXR
+# sequences (file browser, folder dialog or drag & drop); each is matched to a
+# ShotGrid Shot and Sequence. Per row (or in bulk) set the Shot status and task
+# template, pick run-wide adjustments, then one Ingest builds the timelines,
+# tags the clips and runs the export preset - no viewer, no export dialog.
+# This file is UI only: scanning, matching, tagging and running live in
+# ingest_scan / ingest_plan / ingest_options / ingest_timeline / ingest.
 
 import os
+import time
 
 from sgtk.platform.qt import QtCore, QtGui
 
 try:
-    from . import ingest, ingest_naming, ingest_plan, ingest_scan, ingest_timeline
+    from . import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
 except ImportError:  # pragma: no cover - tests load the modules flat
-    import ingest, ingest_naming, ingest_plan, ingest_scan, ingest_timeline
+    import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
 
-COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Notes / result"]
-C_USE, C_SEQ, C_SHOT, C_FRAMES, C_SIZE, C_MATCH, C_NOTES = range(7)
+COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",
+           "Notes / result"]
+C_USE, C_SEQ, C_SHOT, C_FRAMES, C_SIZE, C_MATCH, C_STATUS, C_TEMPLATE, C_NOTES = range(9)
+ITEM_ROLE = QtCore.Qt.UserRole + 1
+KEEP = "(keep)"
+DEFAULT = "(app default)"
+PRESET = "(preset)"
 POLL_MS = 1000
 POLL_TIMEOUT_S = 15 * 60
+SETTINGS_ORG, SETTINGS_APP = "SlateX", "tk-hiero-export-ingest"
+
+
+class ChoiceDelegate(QtGui.QStyledItemDelegate):
+    """Edits a cell with a dropdown. ``blank`` is shown for an empty value."""
+
+    def __init__(self, choices, blank, parent=None):
+        super(ChoiceDelegate, self).__init__(parent)
+        self._choices = [blank] + list(choices)
+        self._blank = blank
+
+    def createEditor(self, parent, option, index):
+        combo = QtGui.QComboBox(parent)
+        combo.addItems(self._choices)
+        return combo
+
+    def setEditorData(self, editor, index):
+        value = index.data() or self._blank
+        editor.setCurrentIndex(max(0, editor.findText(value)))
+
+    def setModelData(self, editor, model, index):
+        value = editor.currentText()
+        model.setData(index, "" if value == self._blank else value)
+
+
+class Prefs(object):
+    """Per-artist memory of the panel's last choices (QSettings)."""
+
+    def __init__(self):
+        self._qs = QtCore.QSettings(SETTINGS_ORG, SETTINGS_APP)
+
+    def get(self, key, default=None, kind=str):
+        value = self._qs.value(key, default)
+        if value is None:
+            return default
+        if kind is bool:  # QSettings may hand back "true"/"false"
+            return value in (True, "true", "True", 1, "1")
+        try:
+            return kind(value)
+        except (TypeError, ValueError):
+            return default
+
+    def set(self, key, value):
+        self._qs.setValue(key, value)
 
 
 class IngestPanel(QtGui.QWidget):
     def __init__(self, app, parent=None):
         super(IngestPanel, self).__init__(parent)
         self._app = app
+        self._prefs = Prefs()
         self._items = []
+        self._results = {}           # id(item) -> result text
+        self._todo = []
         self._planner = None
         self._running = False
         self._poll_started = None
         self._building = False
+        self._choices = self._load_choices()
         self.setAcceptDrops(True)
-        self.resize(1150, 640)
+        self.resize(1300, 720)
 
-        # -- file browser ---------------------------------------------------
-        root = app.get_setting("ingest_browse_root") or os.path.expanduser("~")
+        split = QtGui.QSplitter()
+        split.addWidget(self._build_browser())
+        split.addWidget(self._build_plan_side())
+        split.setStretchFactor(1, 3)
+        lay = QtGui.QVBoxLayout(self)
+        lay.addWidget(split)
+
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(POLL_MS)
+        self._timer.timeout.connect(self._poll_session)
+
+    # -- layout -----------------------------------------------------------------
+    def _build_browser(self):
+        root = self._app.get_setting("ingest_browse_root") or os.path.expanduser("~")
+        last = self._prefs.get("last_folder", "") or ""
+        if last and not os.path.isdir(last):
+            last = ""
+        if last and not os.path.abspath(last).startswith(os.path.abspath(root)):
+            root = "/"
         self._model = QtGui.QFileSystemModel(self)
         self._model.setRootPath(root)
         self._model.setNameFilters(["*.exr"])
@@ -46,58 +120,152 @@ class IngestPanel(QtGui.QWidget):
         self._tree.setSelectionMode(QtGui.QAbstractItemView.ExtendedSelection)
         for col in (1, 2, 3):
             self._tree.hideColumn(col)
+        if last:  # reopen where the artist was last time
+            index = self._model.index(last)
+            self._tree.setCurrentIndex(index)
+            self._tree.expand(index)
+            self._tree.scrollTo(index)
         add_sel = QtGui.QPushButton("Add selected →")
         add_sel.clicked.connect(self._add_selected)
         add_dir = QtGui.QPushButton("Add folder...")
         add_dir.clicked.connect(self._add_folder)
-        left = QtGui.QVBoxLayout()
-        left.addWidget(QtGui.QLabel("EXR files / folders (drag & drop works too)"))
-        left.addWidget(self._tree)
         row = QtGui.QHBoxLayout()
         row.addWidget(add_sel)
         row.addWidget(add_dir)
+        left = QtGui.QVBoxLayout()
+        left.addWidget(QtGui.QLabel("EXR files / folders (drag & drop works too)"))
+        left.addWidget(self._tree)
         left.addLayout(row)
-        left_w = QtGui.QWidget()
-        left_w.setLayout(left)
+        widget = QtGui.QWidget()
+        widget.setLayout(left)
+        return widget
 
-        # -- plan table -----------------------------------------------------
+    def _build_plan_side(self):
         self._table = QtGui.QTableWidget(0, len(COLUMNS))
         self._table.setHorizontalHeaderLabels(COLUMNS)
         self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.setSelectionBehavior(QtGui.QAbstractItemView.SelectRows)
+        self._table.setSortingEnabled(True)
+        self._table.setItemDelegateForColumn(
+            C_STATUS, ChoiceDelegate(self._choices["statuses"], KEEP, self._table))
+        self._table.setItemDelegateForColumn(
+            C_TEMPLATE, ChoiceDelegate(self._choices["templates"], DEFAULT, self._table))
         self._table.itemChanged.connect(self._on_item_changed)
-        self._auto = QtGui.QCheckBox("Ingest automatically when plates are added")
-        self._auto.setChecked(bool(app.get_setting("ingest_auto_start")))
-        self._go = QtGui.QPushButton("Ingest now")
-        self._go.clicked.connect(self.start)
-        clear = QtGui.QPushButton("Clear list")
-        clear.clicked.connect(self.clear)
+
+        right = QtGui.QVBoxLayout()
+        right.addLayout(self._build_bulk_bar())
+        right.addWidget(self._table)
+        right.addLayout(self._build_options_bar())
+        self._progress = QtGui.QProgressBar()
+        self._progress.setTextVisible(True)
+        self._progress.setValue(0)
+        right.addWidget(self._progress)
         self._log = QtGui.QPlainTextEdit()
         self._log.setReadOnly(True)
-        self._log.setMaximumHeight(110)
+        self._log.setMaximumHeight(120)
+        right.addWidget(self._log)
+        widget = QtGui.QWidget()
+        widget.setLayout(right)
+        return widget
+
+    def _build_bulk_bar(self):
+        self._select_all = QtGui.QCheckBox("Select all")
+        self._select_all.setChecked(True)
+        self._select_all.toggled.connect(self._set_all_enabled)
+        self._bulk_status = QtGui.QComboBox()
+        self._bulk_status.addItems([KEEP] + self._choices["statuses"])
+        self._set_combo(self._bulk_status, self._default_status())
+        self._bulk_template = QtGui.QComboBox()
+        self._bulk_template.addItems([DEFAULT] + self._choices["templates"])
+        self._set_combo(self._bulk_template, self._prefs.get("template", ""))
+        apply_btn = QtGui.QPushButton("Apply to selected rows")
+        apply_btn.setToolTip("Highlighted rows; all ticked rows when none is highlighted.")
+        apply_btn.clicked.connect(self._apply_bulk)
         bar = QtGui.QHBoxLayout()
-        bar.addWidget(self._auto)
+        bar.addWidget(self._select_all)
+        bar.addStretch(1)
+        bar.addWidget(QtGui.QLabel("Status"))
+        bar.addWidget(self._bulk_status)
+        bar.addWidget(QtGui.QLabel("Task template"))
+        bar.addWidget(self._bulk_template)
+        bar.addWidget(apply_btn)
+        return bar
+
+    def _build_options_bar(self):
+        p = self._prefs
+        self._handles_on = QtGui.QCheckBox("Handles")
+        self._handles_on.setChecked(p.get("handles_on", False, bool))
+        self._handles = QtGui.QSpinBox()
+        self._handles.setRange(0, 1000)
+        self._handles.setValue(p.get("handles", 0, int))
+        self._start_on = QtGui.QCheckBox("Start frame")
+        self._start_on.setChecked(p.get("start_on", False, bool))
+        self._start = QtGui.QSpinBox()
+        self._start.setRange(0, 10000000)
+        self._start.setValue(p.get("start", 1001, int))
+        self._cut_type = QtGui.QComboBox()
+        self._cut_type.addItems([PRESET] + self._choices["cut_types"])
+        self._set_combo(self._cut_type, p.get("cut_type", ""))
+        self._dry_run = QtGui.QCheckBox("Dry run (preview only)")
+        self._dry_run.setChecked(p.get("dry_run", bool(self._app.get_setting("ingest_dry_run")), bool))
+        self._auto = QtGui.QCheckBox("Ingest when plates are added")
+        self._auto.setChecked(bool(self._app.get_setting("ingest_auto_start")))
+        clear = QtGui.QPushButton("Clear list")
+        clear.clicked.connect(self.clear)
+        self._go = QtGui.QPushButton("Ingest")
+        self._go.setDefault(True)
+        self._go.clicked.connect(self.start)
+        bar = QtGui.QHBoxLayout()
+        for w in (self._handles_on, self._handles, self._start_on, self._start,
+                  QtGui.QLabel("Cut type"), self._cut_type, self._dry_run, self._auto):
+            bar.addWidget(w)
         bar.addStretch(1)
         bar.addWidget(clear)
         bar.addWidget(self._go)
-        right = QtGui.QVBoxLayout()
-        right.addWidget(self._table)
-        right.addLayout(bar)
-        right.addWidget(self._log)
-        right_w = QtGui.QWidget()
-        right_w.setLayout(right)
+        return bar
 
-        split = QtGui.QSplitter()
-        split.addWidget(left_w)
-        split.addWidget(right_w)
-        split.setStretchFactor(1, 3)
-        lay = QtGui.QVBoxLayout(self)
-        lay.addWidget(split)
+    # -- choices & memory -------------------------------------------------------
+    def _load_choices(self):
+        try:
+            return ingest.load_choices(self._app)
+        except Exception as exc:
+            self._app.log_warning("Ingest panel: could not read statuses/templates: %s" % exc)
+            return {"statuses": [], "templates": [], "cut_types": []}
 
-        self._timer = QtCore.QTimer(self)
-        self._timer.setInterval(POLL_MS)
-        self._timer.timeout.connect(self._poll_session)
+    def _default_status(self):
+        return self._prefs.get("status", self._app.get_setting("ingest_default_shot_status") or "")
 
-    # -- input ----------------------------------------------------------------
+    @staticmethod
+    def _set_combo(combo, value):
+        index = combo.findText(value) if value else 0
+        combo.setCurrentIndex(max(0, index))
+
+    @staticmethod
+    def _combo_value(combo):
+        text = combo.currentText()
+        return "" if text in (KEEP, DEFAULT, PRESET) else text
+
+    def options(self):
+        """The run-wide choices as ingest_options.RunOptions."""
+        return ingest_options.RunOptions(
+            handles=self._handles.value() if self._handles_on.isChecked() else None,
+            start_frame=self._start.value() if self._start_on.isChecked() else None,
+            cut_type=self._combo_value(self._cut_type) or None,
+            dry_run=self._dry_run.isChecked(),
+        )
+
+    def _remember(self):
+        p = self._prefs
+        p.set("status", self._combo_value(self._bulk_status))
+        p.set("template", self._combo_value(self._bulk_template))
+        p.set("handles_on", self._handles_on.isChecked())
+        p.set("handles", self._handles.value())
+        p.set("start_on", self._start_on.isChecked())
+        p.set("start", self._start.value())
+        p.set("cut_type", self._combo_value(self._cut_type))
+        p.set("dry_run", self._dry_run.isChecked())
+
+    # -- input ------------------------------------------------------------------
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
@@ -110,17 +278,22 @@ class IngestPanel(QtGui.QWidget):
         self.add_paths(paths)
 
     def _add_folder(self):
-        folder = QtGui.QFileDialog.getExistingDirectory(self, "Add folder of EXR plates")
+        start = self._prefs.get("last_folder", "") or ""
+        folder = QtGui.QFileDialog.getExistingDirectory(self, "Add folder of EXR plates", start)
         if folder:
             self.add_paths([folder])
 
     def clear(self):
         if self._running:
             return
-        self._items = []
+        self._items, self._results = [], {}
         self._table.setRowCount(0)
+        self._progress.setValue(0)
 
     def add_paths(self, paths):
+        if paths:
+            first = paths[0]
+            self._prefs.set("last_folder", first if os.path.isdir(first) else os.path.dirname(first))
         sequences, skipped = ingest_scan.find_sequences(paths)
         for s in skipped:
             self._say("skipped: %s" % s)
@@ -137,7 +310,12 @@ class IngestPanel(QtGui.QWidget):
             self._say("cannot reach ShotGrid: %s" % exc)
             return
         self._planner = planner
-        self._items.extend(planner.build(sequences))
+        new_items = planner.build(sequences)
+        status = self._combo_value(self._bulk_status) or None
+        template = self._combo_value(self._bulk_template) or None
+        for item in new_items:
+            item.shot_status, item.task_template = status, template
+        self._items.extend(new_items)
         planner.evaluate_all(self._items)
         self._refresh()
         if self._auto.isChecked():
@@ -159,15 +337,18 @@ class IngestPanel(QtGui.QWidget):
             ingest.settings_from_app(app), **kwargs
         )
 
-    # -- table ----------------------------------------------------------------
+    # -- table ------------------------------------------------------------------
     def _refresh(self):
         self._building = True
+        self._table.setSortingEnabled(False)
         try:
             self._table.setRowCount(len(self._items))
             for r, it in enumerate(self._items):
                 use = QtGui.QTableWidgetItem()
-                use.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled)
+                use.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled
+                             | QtCore.Qt.ItemIsSelectable)
                 use.setCheckState(QtCore.Qt.Checked if it.enabled else QtCore.Qt.Unchecked)
+                use.setData(ITEM_ROLE, r)
                 h = it.header or {}
                 size = "%sx%s" % (h["width"], h["height"]) if h else "?"
                 frames = "%d-%d (%d)" % (it.sequence.first, it.sequence.last, it.sequence.count)
@@ -180,83 +361,168 @@ class IngestPanel(QtGui.QWidget):
                     C_FRAMES: QtGui.QTableWidgetItem(frames),
                     C_SIZE: QtGui.QTableWidgetItem(size),
                     C_MATCH: QtGui.QTableWidgetItem(it.status),
-                    C_NOTES: QtGui.QTableWidgetItem(it.message),
+                    C_STATUS: QtGui.QTableWidgetItem(it.shot_status or ""),
+                    C_TEMPLATE: QtGui.QTableWidgetItem(it.task_template or ""),
+                    C_NOTES: QtGui.QTableWidgetItem(self._results.get(id(it), it.message)),
                 }
+                editable = (C_SEQ, C_SHOT, C_STATUS, C_TEMPLATE)
                 for c, cell in cells.items():
-                    if c not in (C_USE, C_SEQ, C_SHOT):
-                        cell.setFlags(QtCore.Qt.ItemIsEnabled)
-                    self._table.setItem(r, c, cell)
+                    if c not in editable and c != C_USE:
+                        cell.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable)
                     if c != C_USE and not it.ok:
                         cell.setForeground(QtGui.QBrush(QtGui.QColor("#d9534f")))
+                    self._table.setItem(r, c, cell)
         finally:
+            self._table.setSortingEnabled(True)
             self._building = False
+
+    def _item_at(self, row):
+        cell = self._table.item(row, C_USE)
+        index = cell.data(ITEM_ROLE) if cell is not None else None
+        return self._items[index] if index is not None and index < len(self._items) else None
+
+    def _row_of(self, item):
+        for row in range(self._table.rowCount()):
+            if self._item_at(row) is item:
+                return row
+        return None
 
     def _on_item_changed(self, cell):
         if self._building or self._running or not self._planner:
             return
-        r, c = cell.row(), cell.column()
-        if r >= len(self._items):
+        it = self._item_at(cell.row())
+        if it is None:
             return
-        it = self._items[r]
+        c = cell.column()
         if c == C_USE:
             it.enabled = cell.checkState() == QtCore.Qt.Checked
-        elif c == C_SHOT:
+            return
+        if c == C_STATUS:
+            it.shot_status = cell.text() or None
+            return
+        if c == C_TEMPLATE:
+            it.task_template = cell.text() or None
+            return
+        if c == C_SHOT:
             self._planner.evaluate(it, shot_code=cell.text())
         elif c == C_SEQ:
             self._planner.evaluate(it, sequence_code=cell.text())
         else:
             return
         self._planner.evaluate_all(self._items)
+        QtCore.QTimer.singleShot(0, self._refresh)  # not while Qt is still committing the edit
+
+    def _set_all_enabled(self, checked):
+        for it in self._items:
+            it.enabled = checked
         self._refresh()
 
-    # -- running --------------------------------------------------------------
+    def _target_items(self):
+        """Highlighted rows, or every ticked row when nothing is highlighted."""
+        rows = sorted(set(i.row() for i in self._table.selectionModel().selectedRows()))
+        if rows:
+            return [self._item_at(r) for r in rows if self._item_at(r) is not None]
+        return [i for i in self._items if i.enabled]
+
+    def _apply_bulk(self):
+        targets = self._target_items()
+        status = self._combo_value(self._bulk_status) or None
+        template = self._combo_value(self._bulk_template) or None
+        for it in targets:
+            it.shot_status, it.task_template = status, template
+        self._refresh()
+        self._say("status %s, task template %s on %d row(s)" % (
+            status or "kept", template or "app default", len(targets)))
+
+    # -- running ----------------------------------------------------------------
     def start(self):
         if self._running:
             return
+        self._remember()
+        options = self.options()
         todo = ingest_plan.Planner.runnable([i for i in self._items if i.enabled])
         if not todo:
             self._say("nothing ready to ingest (fix the red rows)")
             return
+        if options.dry_run:
+            self._preview(todo, options)
+            return
+
         self._running = True
         self._go.setEnabled(False)
+        self._todo = todo
+        self._progress.setRange(0, len(todo))
+        self._progress.setValue(0)
+        for it in todo:
+            self._results[id(it)] = "queued"
         try:
             sequences, failed = ingest_timeline.build_sequences(todo, self._say)
             for it, why in failed:
-                it.own_errors.append("timeline: %s" % why)
-            if not sequences or not ingest.run_ingest(self._app, sequences):
-                self._finish()
+                self._results[id(it)] = "failed: timeline: %s" % why
+            self._todo = [i for i in todo if i not in [f[0] for f in failed]]
+            if not sequences:
+                self._finish("no timeline could be built")
+                return
+            if not ingest.run_ingest(self._app, sequences, self._todo, options):
+                for it in self._todo:
+                    self._results[id(it)] = "failed: export did not start (see log)"
+                self._finish("export did not start")
                 return
         except Exception as exc:
-            self._say("ingest failed to start: %s" % exc)
-            self._finish()
+            for it in self._todo:
+                self._results[id(it)] = "failed: %s" % exc
+            self._finish("ingest failed to start: %s" % exc)
             return
-        self._started = set(i.shot_code for i in todo)
-        self._items = [i for i in self._items if i not in todo] + todo
-        import time
+        self._refresh()
         self._poll_started = time.time()
         self._timer.start()
-        self._say("ingest started for %d plate(s)" % len(todo))
+        self._say("ingest started for %d plate(s)" % len(self._todo))
+
+    def _preview(self, todo, options):
+        for it in self._items:
+            self._results.pop(id(it), None)
+        for it in todo:
+            self._results[id(it)] = "dry run: " + ingest_options.describe(it, options)
+        new_shots = sum(1 for i in todo if i.status != ingest_plan.EXISTS)
+        new_seqs = len(set(i.sequence_code for i in todo
+                           if i.status == ingest_plan.NEW_SHOT_AND_SEQUENCE))
+        self._refresh()
+        self._say("dry run: %d shot(s) to create, %d to match, %d sequence(s) to create - "
+                  "nothing was changed" % (new_shots, len(todo) - new_shots, new_seqs))
 
     def _poll_session(self):
-        import time
         session = getattr(self._app, "ingest_session", None)
         results = dict(session.results) if session else {}
-        for r, it in enumerate(self._items):
-            if it.shot_code in results and it.shot_code in self._started:
+        done_count = 0
+        for it in self._todo:
+            if it.shot_code in results:
                 status, detail = results[it.shot_code]
-                text = status + (": " + detail if detail else "")
-                self._building = True
-                self._table.item(r, C_NOTES).setText(text)
-                self._building = False
-        done = session is None or session.finalized
-        if done or time.time() - self._poll_started > POLL_TIMEOUT_S:
-            self._finish()
+                self._results[id(it)] = status + (": " + detail if detail else "")
+                done_count += 1
+                row = self._row_of(it)
+                if row is not None:
+                    self._building = True
+                    self._table.item(row, C_NOTES).setText(self._results[id(it)])
+                    self._building = False
+        self._progress.setValue(done_count)
+        if session is None:  # ingest_gate_mode "off": the export runs untracked
+            for it in self._todo:
+                self._results[id(it)] = "started (gate off: no per-shot tracking)"
+            self._finish("export started; check Hiero's export queue")
+            return
+        finished = session.finalized
+        if finished or time.time() - self._poll_started > POLL_TIMEOUT_S:
+            for it in self._todo:
+                if it.shot_code not in results:
+                    self._results[id(it)] = "failed: no result from the export (see log)"
+            self._finish("done")
 
-    def _finish(self):
+    def _finish(self, message):
         self._timer.stop()
         self._running = False
         self._go.setEnabled(True)
-        self._say("done")
+        self._refresh()
+        self._say(message)
 
     def _say(self, text):
         self._log.appendPlainText(str(text))

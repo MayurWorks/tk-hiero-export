@@ -27,8 +27,22 @@ configuration:
     ingest_auto_start:
         type: bool
         description: In the "Ingest EXR Plates" panel, start the ingest as soon as
-                     plates are added (rows with problems are held back).
-        default_value: true
+                     plates are added (rows with problems are held back). Off by
+                     default so statuses and adjustments can be set first.
+        default_value: false
+
+    ingest_default_shot_status:
+        type: str
+        description: Shot status code the panel pre-selects for new rows (e.g. "ip").
+                     Empty leaves the Shot status untouched. Each artist's last
+                     choice is remembered and wins over this.
+        default_value: ""
+
+    ingest_dry_run:
+        type: bool
+        description: Start the panel with "Dry run" ticked, so Ingest only shows what
+                     would be created and changes nothing in ShotGrid or on disk.
+        default_value: false
 
     ingest_sequence_rules:
         type: list

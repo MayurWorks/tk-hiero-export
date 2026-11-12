@@ -5,10 +5,17 @@
 # Turns planned plates into what the ingest pipeline understands: one Hiero
 # timeline per ShotGrid Sequence (named exactly like the Sequence code) with
 # one clip per Shot on it (named exactly like the Shot code, cut to the plate's
-# full frame range). The existing export preset then does the rest. hiero is
-# only imported inside the functions that need it.
+# full frame range). Each track item carries the panel's status / task
+# template as Hiero tags (ingest_options), which the export preset maps to
+# ShotGrid. The existing export preset then does the rest. hiero is only
+# imported inside the functions that need it.
 
 import datetime
+
+try:
+    from . import ingest_options
+except ImportError:  # unit tests load the files directly
+    import ingest_options
 
 
 def group_by_sequence(items):
@@ -41,6 +48,14 @@ def _add_clip_to_track(track, clip, name, position, duration):
         track.addTrackItem(track_item)
     track_item.setName(name)
     return track_item
+
+
+def _tag(track_item, names):
+    """Put a Hiero tag called ``name`` on ``track_item`` for each name."""
+    import hiero.core
+
+    for name in names:
+        track_item.addTag(hiero.core.Tag(name))
 
 
 def build_sequences(items, logger=None):
@@ -80,8 +95,15 @@ def build_sequences(items, logger=None):
                             getattr(timeline, setter)(getattr(clip, getter)())
                         except Exception as exc:
                             log("Timeline %s: %s skipped (%s)" % (sequence_code, setter, exc))
+                track_item = _add_clip_to_track(track, clip, item.shot_code, position, duration)
+                try:
+                    _tag(track_item, ingest_options.tags_for(item))
+                except Exception:
+                    # an untagged plate would be exported without its status:
+                    # take it off the timeline instead
+                    track.removeItem(track_item)
+                    raise
                 ingest_bin.addItem(hiero.core.BinItem(clip))
-                _add_clip_to_track(track, clip, item.shot_code, position, duration)
                 position += duration
                 placed += 1
             except Exception as exc:
