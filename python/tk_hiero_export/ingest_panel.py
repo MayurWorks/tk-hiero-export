@@ -18,12 +18,12 @@ import time
 from sgtk.platform.qt import QtCore, QtGui
 
 try:
-    from . import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
-    from . import fast_ingest, ingest_sheet, review_dispatch, review_job
+    from . import ingest, ingest_options, ingest_plan, ingest_scan, ingest_timeline
+    from . import fast_ingest, review_dispatch, review_job
     from . import cutlist, ingest_report, ingest_service
 except ImportError:  # pragma: no cover - tests load the modules flat
-    import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
-    import fast_ingest, ingest_sheet, review_dispatch, review_job
+    import ingest, ingest_options, ingest_plan, ingest_scan, ingest_timeline
+    import fast_ingest, review_dispatch, review_job
     import cutlist, ingest_report, ingest_service
 
 COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",

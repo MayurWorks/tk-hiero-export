@@ -122,6 +122,8 @@ def test_dispatch_worker_nuke_render_and_upload(mods, tmp_path, monkeypatch):
         if all(s in ("done", "failed") for s in states):
             break
         time.sleep(0.2)
+    while time.time() < deadline and "review worker: 2 done" not in open(d.last_log).read():
+        time.sleep(0.1)  # the worker writes its last line just after the jobs finish
     worker_log = open(d.last_log).read()
     assert states == ["done", "done"], (states, worker_log,
                                         [open(os.path.splitext(p)[0] + ".render.log").read()
