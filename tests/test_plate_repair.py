@@ -51,8 +51,8 @@ class FakeSg:
         if entity == "Project":
             return {"id": 1, "name": "storm", "sg_projectcode": "str"}
         if entity == "PublishedFile":
-            name = [f[2] for f in filters if f[0] == "name"][0]
-            return {"id": 9} if name in self.existing else None
+            names = [f[2] for f in filters if f[0] == "name"][0]  # "in" filter
+            return {"id": 9} if set(names) & set(self.existing) else None
         return None
 
     def find(self, entity, filters, fields=None):

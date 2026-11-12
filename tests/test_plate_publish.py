@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import pathlib
 
 import pytest
@@ -148,3 +149,21 @@ def test_register_refuses_zero_byte_frames(tmp_path):
     )
     assert out is None and FakeSgtk.util.calls == []
     assert any("zero-byte" in m for lvl, m in log.msgs)
+
+
+def test_publish_name_drops_frame_token_and_version():
+    assert pp.publish_name("/p/STRM_scEP_1_STRM_E1_0010_plate_p001.%04d.exr") == \
+        "STRM_scEP_1_STRM_E1_0010_plate.exr"
+    assert pp.publish_name("/p/STRM_E1_0010_plate_v012.####.exr") == "STRM_E1_0010_plate.exr"
+    assert pp.publish_name("/p/STRM_E1_0010_bg01.%04d.exr") == "STRM_E1_0010_bg01.exr"
+
+
+def test_new_name_still_matches_plates_published_with_the_old_name(tmp_path):
+    FakeSgtk.util.calls = []
+    pattern = _make_frames(tmp_path, [1001])
+    sg = FakeSg(existing={"id": 12})
+    pp.register_plate_publish(FakeSgtk, "tk", sg, FakeCtx(), pattern, 1, "Plate")
+    name_filter = [f for f in sg.filters if f[0] == "name"][0]
+    assert name_filter[1] == "in"
+    assert os.path.basename(pattern) in name_filter[2]
+    assert pp.publish_name(pattern) in name_filter[2]

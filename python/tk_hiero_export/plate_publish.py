@@ -89,15 +89,33 @@ def sequence_dirname(path):
     return os.path.dirname(path.replace("\\", "/"))
 
 
+_FRAME_TOKEN = re.compile(r"[._](%0\d+d|#+|@+|\$F\d*)(?=\.)")
+_VERSION_TOKEN = re.compile(r"[._-][pv]\d+(?=[._-]|$)", re.IGNORECASE)
+
+
+def publish_name(path):
+    """
+    The PublishedFile name for a plate: the file name without frame number
+    and version, e.g. ``STRM_E1_0010_plate_p003.%04d.exr`` ->
+    ``STRM_E1_0010_plate.exr``. Every version of a plate shares it, which is
+    what the Loader groups versions by (the version lives in version_number).
+    """
+    name = _FRAME_TOKEN.sub("", os.path.basename(path.replace("\\", "/")))
+    stem, ext = os.path.splitext(name)
+    return _VERSION_TOKEN.sub("", stem) + ext
+
+
 def find_existing_publish(sg, entity, name, version_number, published_file_type):
     """
-    Return the existing PublishedFile for this plate (same Shot, name, version
-    and type) or None. Used so a re-run of an ingest or the backfill script
-    never creates duplicates.
+    Return the existing PublishedFile for this plate (same Shot, version and
+    type, named either ``name`` or its version-less publish_name(), so plates
+    published before names lost their version still match) or None. Used so
+    a re-run of an ingest or the backfill script never creates duplicates.
     """
+    names = sorted(set([name, publish_name(name)]))
     filters = [
         ["entity", "is", entity],
-        ["name", "is", name],
+        ["name", "in", names],
         ["version_number", "is", int(version_number)],
         ["published_file_type.PublishedFileType.code", "is", published_file_type],
     ]
@@ -165,11 +183,13 @@ def register_plate_publish(
             _log("error", "Plate NOT registered: the copy is incomplete. Re-run the ingest.")
             return None
 
-    name = os.path.basename(pattern)
+    name = publish_name(pattern)
     entity = context.entity
     if entity is not None:
+        # the file name, so plates published before names dropped the
+        # version (see publish_name) are found too
         existing = find_existing_publish(
-            sg, entity, name, version_number, published_file_type
+            sg, entity, os.path.basename(pattern), version_number, published_file_type
         )
         if existing:
             _log("info", "Plate already published (PublishedFile %s)", existing["id"])
