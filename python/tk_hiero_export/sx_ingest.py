@@ -382,7 +382,8 @@ def main(argv=None, connect=None):
         raise
     except Exception as exc:
         say("ERROR: %s" % exc)
-        traceback.print_exc()
+        if type(exc).__name__ != "HeadlessError":  # set-up problems need no traceback
+            traceback.print_exc()
         return 1
 
 
