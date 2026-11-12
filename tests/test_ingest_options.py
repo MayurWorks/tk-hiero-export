@@ -169,3 +169,57 @@ def test_run_ingest_with_items_and_options(mods, monkeypatch):
     assert ok and seen["handles"] == 8 and ("SX status: ip", "ip") in seen["status_map"]
     assert props["cutHandles"] == 12  # preset back as it was
     assert ("SX status: ip", "ip") in props["shotgunShotCreateProperties"]["sg_status_hiero_tags"]
+
+
+# -- plates in place ---------------------------------------------------------------
+def test_in_place_tag_and_detection(mods):
+    it = _item(mods, shot_status="ip")
+    assert mods.opt.tags_for(it, in_place=True) == ["SX plates: in place", "SX status: ip"]
+    tag = types.SimpleNamespace(name=lambda: "SX plates: in place")
+    assert mods.opt.is_in_place(types.SimpleNamespace(tags=lambda: [tag]))
+    assert not mods.opt.is_in_place(types.SimpleNamespace(tags=lambda: []))
+    assert not mods.opt.is_in_place(object())  # no tags() at all
+
+
+def _seq_item(mods, first):
+    it = _item(mods)
+    it.sequence = types.SimpleNamespace(first=first)
+    return it
+
+
+def test_renumber_conflicts_only_in_place(mods):
+    a, b = _seq_item(mods, 1001), _seq_item(mods, 86400)
+    custom = {"startFrameSource": "Custom", "startFrameIndex": 1001}
+    on = mods.opt.RunOptions(in_place=True)
+    assert [i for i, _ in mods.opt.renumber_conflicts(custom, [a, b], on)] == [b]
+    assert mods.opt.renumber_conflicts(custom, [a, b], mods.opt.RunOptions()) == []
+    assert mods.opt.renumber_conflicts({"startFrameSource": "Source"}, [a, b], on) == []
+    override = mods.opt.RunOptions(in_place=True, start_frame=86400)
+    assert [i for i, _ in mods.opt.renumber_conflicts(custom, [a, b], override)] == [a]
+    assert mods.opt.renumber_conflicts({}, [a, b], on) == []  # keys unknown: no guess
+
+
+def test_outside_storage(mods, tmp_path):
+    inside = tmp_path / "jobs" / "storm" / "Plates"
+    inside.mkdir(parents=True)
+    link = tmp_path / "mnt"
+    link.symlink_to(tmp_path / "jobs")
+    paths = [str(inside / "a.%04d.exr"), str(link / "storm" / "Plates" / "b.%04d.exr"),
+             str(tmp_path / "dump" / "c.%04d.exr")]
+    assert mods.opt.outside_storage(paths, [str(tmp_path / "jobs" / "storm")]) == [paths[2]]
+    assert mods.opt.outside_storage(paths, []) == []
+
+
+def test_describe_in_place(mods):
+    it = _item(mods, status=mods.plan.EXISTS)
+    assert mods.opt.describe(it, mods.opt.RunOptions(in_place=True)).endswith(
+        "plates used in place (no copy) + MOV")
+
+
+def test_timeline_tags_in_place(mods, monkeypatch):
+    _fake_hiero(monkeypatch)
+    tl = importlib.import_module("tkhe_opt.ingest_timeline")
+    it = _item(mods)
+    it.sequence = types.SimpleNamespace(hash_pattern="/p/x.####.exr")
+    sequences, failed = tl.build_sequences([it], in_place=True)
+    assert not failed

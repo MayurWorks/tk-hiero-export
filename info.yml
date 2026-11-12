@@ -38,12 +38,12 @@ configuration:
                      choice is remembered and wins over this.
         default_value: ""
 
-    ingest_register_in_place:
+    ingest_plates_in_place:
         type: bool
-        description: Start the panel with "Register in place" ticked. Plates are then
-                     registered where they already are (Shot/Sequence created or
-                     matched, Plate PublishedFile on the files as they sit) - no Hiero
-                     export, no copy. Only for plates already in their final location.
+        description: Start the panel with "Plates in place" ticked. The full ingest
+                     runs (Shot, Cut, Nuke script, review MOV, Version) but the EXR
+                     frames are not copied; the files where they are become the
+                     Shot's plate. Only for plates already in their final location.
         default_value: false
 
     ingest_dry_run:

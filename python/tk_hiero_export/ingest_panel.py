@@ -16,11 +16,9 @@ import time
 from sgtk.platform.qt import QtCore, QtGui
 
 try:
-    from . import (ingest, ingest_naming, ingest_options, ingest_plan, ingest_register,
-                   ingest_scan, ingest_timeline)
+    from . import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
 except ImportError:  # pragma: no cover - tests load the modules flat
-    import ingest, ingest_naming, ingest_options, ingest_plan, ingest_register, ingest_scan, \
-        ingest_timeline
+    import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
 
 COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",
            "Notes / result"]
@@ -208,13 +206,13 @@ class IngestPanel(QtGui.QWidget):
         self._cut_type = QtGui.QComboBox()
         self._cut_type.addItems([PRESET] + self._choices["cut_types"])
         self._set_combo(self._cut_type, p.get("cut_type", ""))
-        self._in_place = QtGui.QCheckBox("Register in place (no copy)")
+        self._in_place = QtGui.QCheckBox("Plates in place (no copy)")
         self._in_place.setToolTip(
-            "Create/match Shots and register the plates where they are as Plate "
-            "publishes. No Hiero export, no copy. Handles / start frame / cut type "
-            "do not apply.")
+            "Full ingest (Shot, Cut, Nuke script, review MOV, Version) but the EXRs "
+            "are not copied: the files where they are become the Shot's plate. "
+            "Only for plates already in their final location.")
         self._in_place.setChecked(
-            p.get("in_place", bool(self._app.get_setting("ingest_register_in_place")), bool))
+            p.get("in_place", bool(self._app.get_setting("ingest_plates_in_place")), bool))
         self._dry_run = QtGui.QCheckBox("Dry run (preview only)")
         self._dry_run.setChecked(p.get("dry_run", bool(self._app.get_setting("ingest_dry_run")), bool))
         self._auto = QtGui.QCheckBox("Ingest when plates are added")
@@ -262,6 +260,7 @@ class IngestPanel(QtGui.QWidget):
             start_frame=self._start.value() if self._start_on.isChecked() else None,
             cut_type=self._combo_value(self._cut_type) or None,
             dry_run=self._dry_run.isChecked(),
+            in_place=self._in_place.isChecked(),
         )
 
     def _remember(self):
@@ -455,11 +454,13 @@ class IngestPanel(QtGui.QWidget):
         if not todo:
             self._say("nothing ready to ingest (fix the red rows)")
             return
+        todo = self._in_place_checks(todo, options)
+        if not todo:
+            self._refresh()
+            self._say("nothing ready to ingest (see the Notes column)")
+            return
         if options.dry_run:
             self._preview(todo, options)
-            return
-        if self._in_place.isChecked():
-            self._register_in_place(todo)
             return
 
         self._running = True
@@ -470,7 +471,8 @@ class IngestPanel(QtGui.QWidget):
         for it in todo:
             self._results[id(it)] = "queued"
         try:
-            sequences, failed = ingest_timeline.build_sequences(todo, self._say)
+            sequences, failed = ingest_timeline.build_sequences(
+                todo, self._say, in_place=options.in_place)
             for it, why in failed:
                 self._results[id(it)] = "failed: timeline: %s" % why
             self._todo = [i for i in todo if i not in [f[0] for f in failed]]
@@ -492,32 +494,30 @@ class IngestPanel(QtGui.QWidget):
         self._timer.start()
         self._say("ingest started for %d plate(s)" % len(self._todo))
 
-    def _register_in_place(self, todo):
-        """Register plates where they are: a few ShotGrid writes per plate."""
-        self._running = True
-        self._go.setEnabled(False)
-        self._progress.setRange(0, len(todo))
-        ok = 0
-        try:
-            registrar = ingest.make_registrar(self._app)
-            for n, it in enumerate(todo, 1):
-                good, message = registrar.register(it)
-                ok += good
-                self._results[id(it)] = ("ok: " if good else "") + message
-                self._progress.setValue(n)
-                QtGui.QApplication.processEvents()  # keep the panel painting
-        except Exception as exc:
-            self._say("register in place stopped: %s" % exc)
-        finally:
-            self._finish("registered in place: %d ok, %d failed" % (ok, len(todo) - ok))
+    def _in_place_checks(self, todo, options):
+        """In place: drop plates whose frame numbers the export would change,
+        and warn about plates outside project storage. Returns what can run."""
+        if not options.in_place:
+            return todo
+        preset = ingest.ensure_preset(self._app)
+        properties = preset.properties() if preset is not None else {}
+        blocked = dict((id(i), why) for i, why in
+                       ingest_options.renumber_conflicts(properties, todo, options))
+        for it in todo:
+            if id(it) in blocked:
+                self._results[id(it)] = "blocked: " + blocked[id(it)]
+        runnable = [i for i in todo if id(i) not in blocked]
+        roots = list((getattr(self._app.sgtk, "roots", None) or {}).values())
+        for path in ingest_options.outside_storage([i.sequence.pattern for i in runnable], roots):
+            self._say("WARNING: %s is outside project storage; it becomes the plate's "
+                      "final path, so it must never move" % path)
+        return runnable
 
     def _preview(self, todo, options):
         for it in self._items:
             self._results.pop(id(it), None)
-        in_place = self._in_place.isChecked()
         for it in todo:
-            self._results[id(it)] = "dry run: " + (
-                ingest_register.describe(it) if in_place else ingest_options.describe(it, options))
+            self._results[id(it)] = "dry run: " + ingest_options.describe(it, options)
         new_shots = sum(1 for i in todo if i.status != ingest_plan.EXISTS)
         new_seqs = len(set(i.sequence_code for i in todo
                            if i.status == ingest_plan.NEW_SHOT_AND_SEQUENCE))

@@ -6,6 +6,11 @@
 # pipeline plate folder, registers the copied sequence as a ShotGrid
 # PublishedFile. Without this the plate only exists on disk and every consumer
 # (Nuke Read node setup, Loader, Breakdown) has to guess its location.
+#
+# In place: a clip tagged ingest_options.IN_PLACE_TAG is NOT copied; its own
+# EXR files are registered as the plate (their location becomes the plate's
+# final path). The rest of the export (Shot, Cut, Nuke script, MOV, Version)
+# runs as usual.
 
 from hiero.exporters import FnCopyExporter
 
@@ -14,6 +19,7 @@ import sgtk
 from .base import ShotgunHieroObjectBase
 from . import plate_publish
 from . import ingest
+from . import ingest_options
 from . import HieroGetShot
 
 try:  # the UI base class is not present in every Hiero version
@@ -31,12 +37,26 @@ class ShotgunCopyPlateExporter(ShotgunHieroObjectBase, FnCopyExporter.CopyExport
         FnCopyExporter.CopyExporter.__init__(self, initDict)
         self._resolved_export_path = None
         self._tk_version_number = None
+        self._in_place = ingest_options.is_in_place(self._item)
 
     def taskStep(self):
         if self._resolved_export_path is None:
-            self._resolved_export_path = self.resolvedExportPath().replace("\\", "/")
+            self._resolved_export_path = self._plate_path()
             self._tk_version_number = self._formatTkVersionString(self.versionString())
+        if self._in_place:
+            return False  # nothing to copy: the task is done
         return FnCopyExporter.CopyExporter.taskStep(self)
+
+    def _plate_path(self):
+        """Where the plate lives after this task: the copy, or in place the
+        clip's own files."""
+        if self._in_place:
+            source = self._item.source().mediaSource().fileinfos()[0].filename()
+            self.app.log_info(
+                "SX ingest: %s uses its plate in place (no copy): %s"
+                % (self._item.name(), source))
+            return source.replace("\\", "/")
+        return self.resolvedExportPath().replace("\\", "/")
 
     def finishTask(self):
         FnCopyExporter.CopyExporter.finishTask(self)
@@ -80,7 +100,7 @@ class ShotgunCopyPlateExporter(ShotgunHieroObjectBase, FnCopyExporter.CopyExport
 
     def _register_plate(self):
         if self._resolved_export_path is None:
-            self._resolved_export_path = self.resolvedExportPath().replace("\\", "/")
+            self._resolved_export_path = self._plate_path()
             self._tk_version_number = self._formatTkVersionString(self.versionString())
 
         path = self._resolved_export_path
@@ -108,10 +128,12 @@ class ShotgunCopyPlateExporter(ShotgunHieroObjectBase, FnCopyExporter.CopyExport
         )
         if result is None:
             raise sgtk.TankError(
-                "Plate %s was copied but NOT published (incomplete or missing "
-                "frames). See the log for details." % path
+                "Plate %s was %s but NOT published (incomplete or missing "
+                "frames). See the log for details."
+                % (path, "used in place" if self._in_place else "copied")
             )
-        return "ok", "p%03d" % int(self._tk_version_number)
+        return "ok", "p%03d%s" % (int(self._tk_version_number),
+                                  " in place" if self._in_place else "")
 
 
 class ShotgunCopyPlatePreset(ShotgunHieroObjectBase, FnCopyExporter.CopyPreset):

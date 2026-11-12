@@ -9,6 +9,7 @@
 # task_template_map (read by shot_updater.py). Pure Python: no hiero, no Qt.
 
 import contextlib
+import os
 
 try:
     from . import ingest_plan as plan
@@ -17,6 +18,10 @@ except ImportError:  # unit tests load the files directly
 
 STATUS_TAG = "SX status: %s"
 TEMPLATE_TAG = "SX template: %s"
+# On a track item: the export registers the clip's own EXR files as the plate
+# (no copy) and the Nuke script reads them where they are. Read by
+# sg_copy_plate_export.py and sg_nuke_shot_export.py through is_in_place().
+IN_PLACE_TAG = "SX plates: in place"
 SG_PROPERTIES = "shotgunShotCreateProperties"
 
 # Hiero ShotProcessor preset keys for the run-wide adjustments. Only keys the
@@ -28,16 +33,18 @@ START_FRAME_KEYS = (("startFrameSource", "Custom"), ("startFrameIndex", None))
 class RunOptions(object):
     """Run-wide choices. ``None`` means "leave the preset as it is"."""
 
-    def __init__(self, handles=None, start_frame=None, cut_type=None, dry_run=False):
+    def __init__(self, handles=None, start_frame=None, cut_type=None, dry_run=False,
+                 in_place=False):
         self.handles = handles
         self.start_frame = start_frame
         self.cut_type = cut_type
         self.dry_run = dry_run
+        self.in_place = in_place
 
 
-def tags_for(item):
+def tags_for(item, in_place=False):
     """Hiero tag names to put on the item's track item."""
-    names = []
+    names = [IN_PLACE_TAG] if in_place else []
     if item.shot_status:
         names.append(STATUS_TAG % item.shot_status)
     if item.task_template:
@@ -67,6 +74,48 @@ def ensure_tag_maps(sg_properties, items):
                 added.append((tag, value))
         sg_properties[key] = pairs
     return added
+
+
+def is_in_place(track_item):
+    """True when ``track_item`` carries the in-place tag."""
+    try:
+        return any(tag.name() == IN_PLACE_TAG for tag in track_item.tags())
+    except Exception:
+        return False
+
+
+def renumber_conflicts(properties, items, options):
+    """
+    In place, the files keep their own frame numbers, so the export must number
+    the shot the same way. Returns ``[(item, reason)]`` for plates whose first
+    frame differs from the custom start frame the run would use. Nothing is
+    reported when the preset has no start-frame keys (see START_FRAME_KEYS).
+    """
+    if not options.in_place:
+        return []
+    if options.start_frame is not None:
+        start = options.start_frame
+    elif properties.get("startFrameSource") == "Custom" and "startFrameIndex" in properties:
+        start = int(properties["startFrameIndex"])
+    else:
+        return []  # "Source": shots are numbered like the files
+    return [(i, "in place needs the shot to start at the file's first frame %d, "
+                "the export would start it at %d" % (i.sequence.first, start))
+            for i in items if i.sequence.first != start]
+
+
+def outside_storage(paths, roots):
+    """The ``paths`` that are under none of the project storage ``roots``
+    (symlinks resolved), i.e. plates that would be registered off-project."""
+    real_roots = [os.path.realpath(r).rstrip("/") + "/" for r in roots if r]
+    if not real_roots:
+        return []
+    outside = []
+    for path in paths:
+        folder = os.path.realpath(os.path.dirname(path)).rstrip("/") + "/"
+        if not any(folder.startswith(root) for root in real_roots):
+            outside.append(path)
+    return outside
 
 
 def _overrides(properties, options):
@@ -128,4 +177,6 @@ def describe(item, options):
         extras.append("start %d" % options.start_frame)
     if options.cut_type:
         extras.append("cut type %s" % options.cut_type)
+    if options.in_place:
+        extras.append("plates used in place (no copy) + MOV")
     return what + ("; " + ", ".join(extras) if extras else "")

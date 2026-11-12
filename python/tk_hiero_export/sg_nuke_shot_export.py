@@ -17,6 +17,7 @@ from hiero.core import nuke
 from hiero.exporters import FnNukeShotExporter
 from hiero.exporters import FnNukeShotExporterUI
 from .collating_exporter import CollatedShotPreset
+from . import ingest_options
 
 import sgtk
 from sgtk.platform.qt import QtGui, QtCore
@@ -121,6 +122,14 @@ class ShotgunNukeShotExporter(
         """
         Constructor
         """
+        # In place the plate is not copied, so a Read on the copy path would
+        # point at nothing: with no readPaths Hiero reads the clip's own media.
+        # A per-task copy of the preset, the shared preset stays as it is.
+        item = initDict.get("item") if hasattr(initDict, "get") else None
+        if item is not None and ingest_options.is_in_place(item):
+            preset = initDict["preset"]
+            properties = dict(preset.properties(), readPaths=[])
+            initDict["preset"] = ShotgunNukeShotPreset(preset.name(), properties)
         FnNukeShotExporter.NukeShotExporter.__init__(self, initDict)
         self._resolved_export_path = None
         self._tk_version_number = None

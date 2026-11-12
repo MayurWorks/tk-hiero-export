@@ -58,12 +58,14 @@ def _tag(track_item, names):
         track_item.addTag(hiero.core.Tag(name))
 
 
-def build_sequences(items, logger=None):
+def build_sequences(items, logger=None, in_place=False):
     """
     Build the timelines for ``items`` (ingest_plan.PlanItem, already checked).
     Returns ``(hiero_sequences, failed)`` where ``failed`` is a list of
     ``(item, reason)``. The clips and timelines are kept in the project in a
-    bin "Ingest <date time>" so the artist can see what was ingested.
+    bin "Ingest <date time>" so the artist can see what was ingested. With
+    ``in_place`` every clip is tagged so the export registers its own EXRs
+    instead of copying them.
     """
     import hiero.core
 
@@ -97,7 +99,7 @@ def build_sequences(items, logger=None):
                             log("Timeline %s: %s skipped (%s)" % (sequence_code, setter, exc))
                 track_item = _add_clip_to_track(track, clip, item.shot_code, position, duration)
                 try:
-                    _tag(track_item, ingest_options.tags_for(item))
+                    _tag(track_item, ingest_options.tags_for(item, in_place))
                 except Exception:
                     # an untagged plate would be exported without its status:
                     # take it off the timeline instead
