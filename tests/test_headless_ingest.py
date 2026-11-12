@@ -306,3 +306,16 @@ class bootstrap(object):
     finally:
         sys.modules.pop("sgtk", None)
         sys.path.remove(str(core))
+
+
+def test_info_defaults_without_pyyaml_match_pyyaml():
+    if PKG not in sys.path:
+        sys.path.insert(0, PKG)
+    sys.modules.pop("headless", None)
+    headless = importlib.import_module("headless")
+    full = headless.info_defaults()
+    mini = headless._scalar_defaults(open(headless.INFO_YML).read())
+    assert set(full) == set(mini)
+    for key, value in full.items():
+        if not isinstance(value, (list, dict)):
+            assert mini[key] == value, key

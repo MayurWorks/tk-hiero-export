@@ -117,14 +117,60 @@ def find_project(sg, ref):
 
 
 def info_defaults(path=INFO_YML):
-    """Every tk-hiero-export setting's default, from info.yml."""
+    """Every tk-hiero-export setting's default, from info.yml (PyYAML when
+    this Python has it - tk-core puts it on the path - else the scalar
+    defaults read line by line)."""
     try:
         import yaml
     except ImportError:
-        from tank_vendor import yaml
+        yaml = None
     with open(path) as handle:
-        data = yaml.safe_load(handle) or {}
-    return dict((k, (v or {}).get("default_value")) for k, v in (data.get("configuration") or {}).items())
+        text = handle.read()
+    if yaml is not None:
+        data = yaml.safe_load(text) or {}
+        return dict((k, (v or {}).get("default_value"))
+                    for k, v in (data.get("configuration") or {}).items())
+    return _scalar_defaults(text)
+
+
+def _scalar(value):
+    value = value.strip()
+    if not value or value.startswith(("-", "[", "{")) and value not in ("[]", "{}"):
+        return None
+    if value in ("[]", "{}"):
+        return [] if value == "[]" else {}
+    if value[0] == '"' and value[-1] == '"':
+        return value[1:-1].replace('\\\\', '\\').replace('\\"', '"')
+    if value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("''", "'")
+    low = value.lower()
+    if low in ("true", "false"):
+        return low == "true"
+    for cast in (int, float):
+        try:
+            return cast(value)
+        except ValueError:
+            pass
+    return value
+
+
+def _scalar_defaults(text):
+    defaults, current, inside = {}, None, False
+    for line in text.splitlines():
+        if line.startswith("configuration:"):
+            inside = True
+            continue
+        if inside and line and not line.startswith(" ") and not line.startswith("#"):
+            break
+        match = re.match(r"^    ([A-Za-z0-9_]+):\s*$", line)
+        if inside and match:
+            current = match.group(1)
+            defaults[current] = None
+            continue
+        match = re.match(r"^        default_value:(.*)$", line)
+        if inside and current and match:
+            defaults[current] = _scalar(match.group(1))
+    return defaults
 
 
 def app_settings(tk, project, engine="tk-nuke", app="tk-hiero-export", log=None):
