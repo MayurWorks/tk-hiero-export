@@ -216,6 +216,15 @@ class Builder(object):
             return self.make("ColorBars", "PlateRead")
         read = self.make("Read", "PlateRead")
         self.set(read, "file", nuke_pattern(job["plate"]))
+        if job.get("width") and job.get("height"):
+            # the plate's own format, from its EXR header: a Read made from
+            # Python does not always pick it up, and Reformat needs it
+            try:
+                self.nuke.addFormat("%d %d %s SX_PLATE" % (
+                    int(job["width"]), int(job["height"]), float(job.get("pixel_aspect") or 1.0)))
+                self.set(read, "format", "SX_PLATE")
+            except Exception as exc:
+                self.warnings.append("plate format: %s" % exc)
         for knob, value in (("first", job["first"]), ("last", job["last"]),
                             ("origfirst", job["first"]), ("origlast", job["last"])):
             self.set(read, knob, value)
@@ -298,10 +307,10 @@ class Builder(object):
         top, step = 920, 44
         for i, (label, key) in enumerate(SLATE_ROWS):
             y = top - i * step
-            node = self.text(node, label, (80, y - step, 390, y), 26, (0.45, 0.45, 0.45),
+            node = self.text(node, label, (80, y - step, 390, y), 24, (0.45, 0.45, 0.45),
                              name="SlateLabel%d" % i)
-            node = self.text(node, tcl_safe(clip(s.get(key), 34)), (400, y - step, 990, y),
-                             28, name="SlateValue%d" % i)
+            node = self.text(node, tcl_safe(clip(s.get(key), 40)), (400, y - step, 996, y),
+                             26, name="SlateValue%d" % i)
 
         # a frame of the shot, framed
         node = self.rect(node, (1004, 468, 1840 + 4, 940 + 4), (0.25, 0.25, 0.25), "SlateThumbFrame")

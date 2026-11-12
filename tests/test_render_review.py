@@ -26,8 +26,8 @@ ENUMS = {
 }
 KNOBS = {
     "Root": ["colorManagement", "OCIO_config", "format", "fps", "first_frame", "last_frame"],
-    "Read": ["file", "first", "last", "origfirst", "origlast", "before", "after", "on_error",
-             "colorspace"],
+    "Read": ["file", "format", "first", "last", "origfirst", "origlast", "before", "after",
+             "on_error", "colorspace"],
     "Reformat": ["format", "resize", "black_outside"],
     "Text2": ["message", "box", "xjustify", "yjustify", "global_font_scale", "color"],
     "Rectangle": ["area", "color"],
@@ -147,7 +147,8 @@ def rr():
 def _job(tmp_path, **extra):
     job = {"shot": "STRM_E6_1450", "version_id": 11, "shot_id": 5,
            "plate": "/plates/STRM_E6_1450.####.exr", "first": 1001, "last": 1085,
-           "cut_in": 1009, "cut_out": 1077, "fps": 24,
+           "cut_in": 1009, "cut_out": 1077, "fps": 24, "width": 4448, "height": 3096,
+           "pixel_aspect": 2.0,
            "mov": str(tmp_path / "ref" / "STRM_E6_1450_reference_p001.mov"),
            "thumbnail": str(tmp_path / "ref" / "STRM_E6_1450_reference_p001_thumb.jpg"),
            "ocio_config": "aces_1.2", "read_colorspace": "ACES - ACEScg",
@@ -186,6 +187,8 @@ def test_graph_slate_first_frame_then_plate(rr, tmp_path):
     assert nuke.toNode("PlateRead")["file"].value() == "/plates/STRM_E6_1450.%04d.exr"
     assert nuke.toNode("PlateRead")["colorspace"].value() == "ACES - ACEScg"
     assert nuke.toNode("PlateRead")["before"].value() == "black"
+    assert nuke.toNode("PlateRead")["format"].value() == "SX_PLATE"
+    assert "4448 3096 2.0 SX_PLATE" in nuke.formats
     assert nuke.root()["OCIO_config"].value() == "aces_1.2"
     assert nuke.root()["first_frame"].value() == 1000
     assert nuke.saved == [os.path.splitext(mov)[0] + ".nk"]

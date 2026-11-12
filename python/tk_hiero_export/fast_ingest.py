@@ -405,6 +405,7 @@ class FastIngest(object):
             artist=self.config.get("artist"),
             handles=(self.config.get("handles") or 0) if it.handles is None else it.handles,
             width=header.get("width"), height=header.get("height"),
+            pixel_aspect=header.get("pixel_aspect") or 1.0,
             fps=review.get("fps") or header.get("fps") or 24,
             ocio_config=review.get("ocio_config"),
             read_colorspace=review.get("read_colorspace"),
