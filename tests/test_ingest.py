@@ -178,3 +178,43 @@ def test_gate_with_unreadable_items_warns_and_continues():
     app = FakeApp(SETTINGS)
     ingest.run_gate(app, [object()])
     assert any(lvl == "warning" for lvl, m in app.logs)
+
+
+class FakeWrapper:
+    """hiero.core.ItemWrapper as the Export dialog hands items over."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def item(self):
+        return self._inner
+
+    def sequence(self):
+        return self._inner
+
+    def trackItem(self):
+        return None
+
+
+def test_gate_sees_clips_inside_item_wrappers():
+    a, b = FakeItem("A", "/p/A.%04d.exr"), FakeItem("B", "/p/B.%04d.exr")
+    seq = FakeSequence([FakeTrack("Video 1", [a]), FakeTrack("Video 2", [b])])
+    assert list(ingest.iter_track_items([FakeWrapper(seq)])) == [a, b]
+    assert list(ingest.iter_track_items([FakeWrapper(a)])) == [a]
+
+
+def test_execute_processor_wraps_bare_sequences(monkeypatch):
+    import sys
+    import types
+
+    seen = {}
+    registry = types.SimpleNamespace(
+        createAndExecuteProcessor=lambda preset, items: seen.setdefault("items", items))
+    core = types.SimpleNamespace(taskRegistry=registry, ItemWrapper=FakeWrapper)
+    monkeypatch.setitem(sys.modules, "hiero", types.SimpleNamespace(core=core))
+    monkeypatch.setitem(sys.modules, "hiero.core", core)
+    seq = FakeSequence([])
+    already = FakeWrapper(seq)
+    ingest.execute_processor("preset", [seq, already])
+    assert isinstance(seen["items"][0], FakeWrapper) and seen["items"][0].item() is seq
+    assert seen["items"][1] is already

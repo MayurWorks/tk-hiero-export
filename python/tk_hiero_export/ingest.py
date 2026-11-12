@@ -57,12 +57,28 @@ def _is_track_item(obj):
     return hasattr(obj, "sourceIn") and hasattr(obj, "source")
 
 
+def _unwrap(obj):
+    """What a hiero.core.ItemWrapper holds (Sequence, TrackItem, Clip...);
+    anything else as it is. The Export dialog hands export items over wrapped."""
+    if _is_track_item(obj) or hasattr(obj, "videoTracks"):
+        return obj
+    inner = getattr(obj, "item", None)
+    if callable(inner):
+        try:
+            return inner() or obj
+        except Exception:
+            return obj
+    return obj
+
+
 def iter_track_items(export_items):
     """
     Yield every TrackItem inside ``export_items``, which Hiero may hand over as
-    track items, tracks or whole sequences. Duck typed on purpose.
+    track items, tracks or whole sequences, bare or in ItemWrappers. Duck typed
+    on purpose.
     """
     for obj in export_items or []:
+        obj = _unwrap(obj)
         if _is_track_item(obj):
             yield obj
         elif hasattr(obj, "videoTracks"):  # a Sequence
@@ -423,10 +439,21 @@ def find_preset(name):
     return None
 
 
+def as_export_items(objects):
+    """Export processors call item.sequence() / item.trackItem() on what they
+    are given, so bare Sequences / TrackItems go in a hiero.core.ItemWrapper
+    (passing a Sequence raised "'core.Sequence' object has no attribute
+    'trackItem'")."""
+    import hiero.core
+
+    return [o if hasattr(o, "trackItem") else hiero.core.ItemWrapper(o) for o in objects]
+
+
 def execute_processor(preset, export_items):
     """Run ``preset`` on ``export_items`` using whichever API this Hiero has."""
     import hiero.core
 
+    export_items = as_export_items(export_items)
     registry = hiero.core.taskRegistry
     if hasattr(registry, "createAndExecuteProcessor"):
         return registry.createAndExecuteProcessor(preset, export_items)
