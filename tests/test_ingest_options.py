@@ -223,3 +223,35 @@ def test_timeline_tags_in_place(mods, monkeypatch):
     it.sequence = types.SimpleNamespace(hash_pattern="/p/x.####.exr")
     sequences, failed = tl.build_sequences([it], in_place=True)
     assert not failed
+
+
+class _OrphanSG(object):
+    """Deleted Shot 1210 owns folders, deleted Shot 1300 owns none."""
+
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def find(self, entity_type, filters, fields, retired_only=False):
+        if self.fail:
+            raise RuntimeError("offline")
+        if entity_type == "Shot":
+            assert retired_only
+            codes = filters[1][2]
+            dead = [{"type": "Shot", "id": 1210, "code": "STRM_E6_1450"},
+                    {"type": "Shot", "id": 1300, "code": "STRM_E6_1460"}]
+            return [s for s in dead if s["code"] in codes]
+        ids = [e["id"] for e in filters[0][2]]
+        return [{"entity": {"type": "Shot", "id": 1210}}] if 1210 in ids else []
+
+
+def test_deleted_shot_owning_folders_blocks_its_code(mods):
+    a, b, c = (_item(mods, shot=s) for s in ("STRM_E6_1450", "STRM_E6_1460", "STRM_E6_1470"))
+    found = mods.opt.orphaned_folder_conflicts(_OrphanSG(), {"type": "Project", "id": 93}, [a, b, c])
+    assert [(f[0], f[2]) for f in found] == [(a, [1210])]
+    assert "deleted Shot STRM_E6_1450 (id 1210) still owns its folders" in found[0][1]
+
+
+def test_orphan_check_never_blocks_on_errors(mods):
+    items = [_item(mods, shot="STRM_E6_1450")]
+    assert mods.opt.orphaned_folder_conflicts(_OrphanSG(fail=True), {"id": 93}, items) == []
+    assert mods.opt.orphaned_folder_conflicts(None, {"id": 93}, items) == []

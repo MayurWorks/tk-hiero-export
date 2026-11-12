@@ -104,6 +104,38 @@ def renumber_conflicts(properties, items, options):
             for i in items if i.sequence.first != start]
 
 
+def orphaned_folder_conflicts(sg, project, items):
+    """
+    Shots deleted in ShotGrid keep their folders registered in the path cache,
+    so a new Shot with the same code can never get its folders (Toolkit's
+    "already associated with Shot ... (id N)"). Returns ``[(item, reason)]``
+    for plates whose shot code belongs to a deleted Shot that still owns
+    folders. Never raises: a failed query reports nothing.
+    """
+    codes = sorted(set(i.shot_code for i in items if i.shot_code))
+    if not codes or sg is None or project is None:
+        return []
+    try:
+        deleted = sg.find("Shot", [["project", "is", project], ["code", "in", codes]],
+                          ["code"], retired_only=True)
+        if not deleted:
+            return []
+        links = [{"type": "Shot", "id": s["id"]} for s in deleted]
+        owned = sg.find("FilesystemLocation", [["entity", "in", links]], ["entity"])
+    except Exception:
+        return []
+    owners = set((row.get("entity") or {}).get("id") for row in owned)
+    by_code = {}
+    for shot in deleted:
+        if shot["id"] in owners:
+            by_code.setdefault(shot["code"], []).append(shot["id"])
+    return [(i, "deleted Shot %s (id %s) still owns its folders: restore it in "
+                "ShotGrid, or unregister its folders (see log)"
+             % (i.shot_code, ", ".join(str(n) for n in sorted(by_code[i.shot_code]))),
+             sorted(by_code[i.shot_code]))
+            for i in items if i.shot_code in by_code]
+
+
 def outside_storage(paths, roots):
     """The ``paths`` that are under none of the project storage ``roots``
     (symlinks resolved), i.e. plates that would be registered off-project."""

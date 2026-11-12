@@ -454,6 +454,7 @@ class IngestPanel(QtGui.QWidget):
         if not todo:
             self._say("nothing ready to ingest (fix the red rows)")
             return
+        todo = self._orphan_checks(todo)
         todo = self._in_place_checks(todo, options)
         if not todo:
             self._refresh()
@@ -493,6 +494,37 @@ class IngestPanel(QtGui.QWidget):
         self._poll_started = time.time()
         self._timer.start()
         self._say("ingest started for %d plate(s)" % len(self._todo))
+
+    def _orphan_checks(self, todo):
+        """Block plates whose shot code belongs to a deleted Shot that still
+        owns folders: the export would fail on folder creation."""
+        blocked = ingest_options.orphaned_folder_conflicts(
+            self._app.shotgun, self._app.context.project, todo)
+        for it, why, shot_ids in blocked:
+            self._results[id(it)] = "blocked: " + why
+            self._say("BLOCKED %s: %s. To free the folders, in Hiero's Script Editor:\n%s"
+                      % (it.shot_code, why, self._unregister_snippet(shot_ids)))
+        ids = set(id(b[0]) for b in blocked)
+        return [i for i in todo if id(i) not in ids]
+
+    def _unregister_snippet(self, shot_ids):
+        """Script Editor lines that unregister the deleted Shots' folders."""
+        tk = self._app.sgtk
+        paths = []
+        for shot_id in shot_ids:
+            try:
+                paths += tk.paths_from_entity("Shot", shot_id)
+            except Exception:
+                pass
+        lines = ["  import sgtk",
+                 "  cmd = sgtk.get_command('unregister_folders', "
+                 "sgtk.platform.current_engine().sgtk)"]
+        if paths:
+            lines += ["  cmd.execute({'path': %r})" % p for p in sorted(set(paths))]
+        else:
+            lines += ["  cmd.execute({'entity': {'type': 'Shot', 'id': %d}})" % n
+                      for n in shot_ids]
+        return "\n".join(lines)
 
     def _in_place_checks(self, todo, options):
         """In place: drop plates whose frame numbers the export would change,
