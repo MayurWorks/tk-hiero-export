@@ -430,3 +430,39 @@ def test_worker_runs_as_a_script_with_the_system_python(tmp_path):
     out = subprocess.run([sys.executable, "-I", os.path.join(PKG, "review_worker.py"), "--help"],
                          stdout=subprocess.PIPE, universal_newlines=True)
     assert out.returncode == 0 and "--nuke" in out.stdout
+
+
+def _editorial(mods, order, cut_in, cut_out, rec_in):
+    cutlist = importlib.import_module("tkhe_fast.cutlist")
+    return cutlist.CutInfo(order=order, cut_in=cut_in, cut_out=cut_out, duration=cut_out - cut_in + 1,
+                           rec_in=rec_in, rec_out=rec_in + cut_out - cut_in,
+                           src_in_tc="01:00:10:00", src_out_tc="01:00:13:13",
+                           rec_in_tc="00:59:58:00", rec_out_tc="01:00:01:13", source="cut_v012.edl",
+                           method="timecode")
+
+
+def test_editorial_cut_sets_range_order_and_recuts_existing_shots(mods, tmp_path, run):
+    sg = FakeSG()
+    sg.db["Shot"].append({"type": "Shot", "id": 5, "code": "STRM_E6_1450", "sg_cut_in": 1009,
+                          "sg_cut_out": 1077, "sg_cut_order": 1,
+                          "sg_sequence": {"type": "Sequence", "id": 1, "name": "EP_6"}})
+    sg.db["Cut"].append({"type": "Cut", "id": 900, "entity": {"type": "Sequence", "id": 1},
+                         "revision_number": 3})
+    a = _item(mods, tmp_path, "STRM_E6_1450")
+    a.cut = _editorial(mods, 2, 1012, 1080, 70)
+    b = _item(mods, tmp_path, "STRM_E6_1460")
+    b.cut = _editorial(mods, 1, 1009, 1077, 1)
+    results, sg, tk = run([a, b], sg=sg, handles=8)
+    assert all(r.ok for r in results), [r.message for r in results]
+    assert results[0].cut_change == (1009, 1077, 1012, 1080)
+    assert "re-cut 1009-1077 -> 1012-1080" in results[0].message
+    shots = dict((s["code"], s) for s in sg.db["Shot"])
+    assert shots["STRM_E6_1450"]["sg_cut_in"] == 1012 and shots["STRM_E6_1450"]["sg_cut_order"] == 2
+    assert shots["STRM_E6_1460"]["sg_cut_order"] == 1 and shots["STRM_E6_1460"]["sg_head_in"] == 1001
+    cut = sg.db["Cut"][-1]
+    assert cut["revision_number"] == 4 and "cut_v012.edl" in cut["code"]
+    items = [c for c in sg.db["CutItem"] if c["cut"]["id"] == cut["id"]]
+    assert [c["code"] for c in items] == ["STRM_E6_1460", "STRM_E6_1450"]
+    assert items[1]["edit_in"] == 70 and items[1]["timecode_cut_item_in_text"] == "01:00:10:00"
+    job = mods.job.read_job(results[0].job)
+    assert (job["cut_in"], job["cut_out"]) == (1012, 1080)

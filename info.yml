@@ -150,6 +150,37 @@ configuration:
         description: Fast ingest makes one Cut per Sequence with a CutItem per Shot.
         default_value: true
 
+    ingest_qc:
+        type: bool
+        description: Run plate QC (cut-short, black-looking and duplicated frames,
+                     resolution / channel changes, frame rate and format against the
+                     project) on every plate before ingest. QC errors stop that plate.
+        default_value: true
+
+    ingest_expected_first_frame:
+        type: int
+        description: First frame plates are expected to start at; QC notes others.
+                     0 turns the note off.
+        default_value: 1001
+
+    ingest_default_handles:
+        type: int
+        description: Frames of handle inside each plate when neither the sheet nor
+                     the cut list's timecode says where the cut is.
+        default_value: 0
+
+    ingest_edit_fps:
+        type: float
+        description: Frame rate of editorial cut lists when the project has no
+                     sg_frame_rate.
+        default_value: 24.0
+
+    ingest_plate_roots:
+        type: str
+        description: "Folders (separated by ':') searched for the plates of shots
+                     that are in a cut list but were not added to the ingest."
+        default_value: ""
+
     ingest_dry_run:
         type: bool
         description: Start the panel with "Dry run" ticked, so Ingest only shows what

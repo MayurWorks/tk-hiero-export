@@ -35,7 +35,7 @@ except ImportError:  # unit tests load the files directly
 
 STATUS_FIELD = "sg_status_list"
 SHOT_FIELDS = ["code", "sg_sequence", "sg_cut_in", "sg_cut_out", "sg_head_in", "sg_tail_out",
-               STATUS_FIELD, "sg_format_width", "sg_format_height", "sg_frame_rate"]
+               STATUS_FIELD, "sg_format_width", "sg_format_height", "sg_frame_rate", "sg_cut_order"]
 # always on every entity: never filtered out
 CORE_FIELDS = ("project", "code", "id", "type", "entity", "name")
 
@@ -65,6 +65,23 @@ def cut_fields(first, last, handles=0):
     }
 
 
+def editorial_cut_fields(first, last, info):
+    """Shot range fields from an editorial cut (cutlist.CutInfo) on plate
+    frames ``first``-``last``."""
+    cut_in, cut_out = info.cut_in, info.cut_out
+    out = {
+        "sg_head_in": min(first, cut_in),
+        "sg_cut_in": cut_in,
+        "sg_cut_out": cut_out,
+        "sg_tail_out": max(last, cut_out),
+        "sg_cut_duration": cut_out - cut_in + 1,
+        "sg_working_duration": max(last, cut_out) - min(first, cut_in) + 1,
+    }
+    if info.order is not None:
+        out["sg_cut_order"] = info.order
+    return out
+
+
 class Result(object):
     def __init__(self, item):
         self.item = item
@@ -75,6 +92,8 @@ class Result(object):
         self.created = False
         self.version = None
         self.cut = None           # (cut_in, cut_out)
+        self.cut_change = None    # (old_in, old_out, new_in, new_out) when re-cut
+        self.cut_name = None      # the ShotGrid Cut this plate went into
 
     def fail(self, message):
         self.ok, self.message = False, message
@@ -207,7 +226,12 @@ class FastIngest(object):
         for r in results:
             it = r.item
             item_handles = handles if it.handles is None else it.handles
-            cut = cut_fields(it.sequence.first, it.sequence.last, item_handles)
+            editorial = getattr(it, "cut", None)
+            if editorial is not None and editorial.cut_in is not None:
+                cut = editorial_cut_fields(it.sequence.first, it.sequence.last, editorial)
+            else:
+                editorial = None
+                cut = cut_fields(it.sequence.first, it.sequence.last, item_handles)
             shot = shots.get(it.shot_code)
             if shot is None:
                 data = {"project": self.project, "code": it.shot_code,
@@ -231,12 +255,21 @@ class FastIngest(object):
                 r.cut = (cut["sg_cut_in"], cut["sg_cut_out"])
                 continue
             if shot.get("_pending"):  # same new Shot twice in one run
-                r.cut = (shot["sg_cut_in"], shot["sg_cut_out"])
+                r.cut = (shot.get("sg_cut_in"), shot.get("sg_cut_out"))
                 continue
             update = {}
-            if shot.get("sg_cut_in") is None:
+            old = (shot.get("sg_cut_in"), shot.get("sg_cut_out"))
+            if old[0] is None:
                 update.update(cut)
                 shot.update(cut)
+            elif editorial is not None and old != (cut["sg_cut_in"], cut["sg_cut_out"]):
+                # the editor's cut is the latest word on the range: re-cut
+                r.cut_change = old + (cut["sg_cut_in"], cut["sg_cut_out"])
+                update.update(cut)
+                shot.update(cut)
+            elif editorial is not None and editorial.order is not None and \
+                    shot.get("sg_cut_order") != editorial.order:
+                update["sg_cut_order"] = editorial.order
             if it.shot_status:
                 update[STATUS_FIELD] = it.shot_status
             if it.scope and scope_field and shot.get(scope_field) != it.scope:
@@ -383,6 +416,8 @@ class FastIngest(object):
         r.version = version
 
         made = "created" if r.created else "matched"
+        if r.cut_change:
+            made += " (re-cut %d-%d -> %d-%d)" % r.cut_change
         if version.get("sg_uploaded_movie"):
             r.ok, r.message = True, "%s Shot, plate p%03d in place, Version has its MOV" % (
                 made, number)
@@ -442,17 +477,36 @@ class FastIngest(object):
 
     # -- Cuts (best effort) -----------------------------------------------------------------
     def _cuts(self, done):
+        """One Cut per Sequence. With an editorial cut list the CutItems keep
+        its order, record frames and timecodes, and the Cut is a new revision
+        named after the list; without one, sheet order and back-to-back."""
         by_sequence = {}
         for r in done:
             seq = r.shot.get("sg_sequence") or {}
-            if seq.get("id"):
+            if seq.get("id") and r.cut and r.cut[0] is not None:
                 by_sequence.setdefault(seq["id"], (seq, []))[1].append(r)
         stamp = time.strftime("%Y-%m-%d %H:%M")
         for seq_id, (seq, rows) in by_sequence.items():
             try:
-                cut_data = {"project": self.project, "code": "%s ingest %s" % (
-                    seq.get("name") or seq_id, stamp),
-                    "entity": {"type": "Sequence", "id": seq_id}}
+                editorial = [r for r in rows if getattr(r.item, "cut", None) is not None
+                             and r.item.cut.rec_in is not None]
+                if editorial:
+                    rows = sorted(editorial, key=lambda r: r.item.cut.order or 0) + \
+                        [r for r in rows if r not in editorial]
+                source = editorial[0].item.cut.source if editorial else None
+                previous = self.sg.find("Cut", [["entity", "is", {"type": "Sequence", "id": seq_id}]],
+                                        ["revision_number"])
+                revision = max([c.get("revision_number") or 0 for c in previous] + [len(previous)]) + 1
+                cut_data = {"project": self.project,
+                            "code": "%s %s %s" % (seq.get("name") or seq_id,
+                                                  source or "ingest", stamp),
+                            "entity": {"type": "Sequence", "id": seq_id},
+                            "revision_number": revision,
+                            "description": "from %s" % source if source else "SlateX fast ingest"}
+                if editorial:
+                    cut_data["timecode_start_text"] = editorial[0].item.cut.rec_in_tc
+                    cut_data["timecode_end_text"] = editorial[-1].item.cut.rec_out_tc
+                    cut_data["fps"] = float(self.config.get("fps") or 24)
                 if self.config.get("cut_type"):
                     cut_data["sg_cut_type"] = self.config["cut_type"]
                 cut = self.sg.create("Cut", self._only_known("Cut", cut_data))
@@ -460,17 +514,29 @@ class FastIngest(object):
                 for order, r in enumerate(rows, 1):
                     cut_in, cut_out = r.cut
                     length = cut_out - cut_in + 1
+                    info = getattr(r.item, "cut", None)
                     data = {"project": self.project, "cut": {"type": "Cut", "id": cut["id"]},
                             "code": r.item.shot_code,
                             "shot": {"type": "Shot", "id": r.shot["id"]},
                             "cut_order": order, "cut_item_in": cut_in, "cut_item_out": cut_out,
+                            "cut_item_duration": length,
                             "edit_in": edit_in, "edit_out": edit_in + length - 1}
+                    if info is not None and info.rec_in is not None:
+                        data.update(cut_order=info.order or order, edit_in=info.rec_in,
+                                    edit_out=info.rec_out,
+                                    timecode_cut_item_in_text=info.src_in_tc,
+                                    timecode_cut_item_out_text=info.src_out_tc,
+                                    timecode_edit_in_text=info.rec_in_tc,
+                                    timecode_edit_out_text=info.rec_out_tc)
                     if r.version:
                         data["version"] = {"type": "Version", "id": r.version["id"]}
                     requests.append({"request_type": "create", "entity_type": "CutItem",
-                                     "data": self._only_known("CutItem", data)})
-                    edit_in += length
+                                     "data": self._only_known("CutItem", dict(
+                                         (k, v) for k, v in data.items() if v is not None))})
+                    edit_in = max(edit_in, data["edit_out"]) + 1
                 self.sg.batch(requests)
+                for r in rows:
+                    r.cut_name = cut_data["code"]
             except Exception as exc:
                 self._log("warning", "fast ingest: Cut for %s not made: %s" % (
                     seq.get("name") or seq_id, exc))
@@ -491,6 +557,11 @@ def describe(item, options, where):
     handles = options.handles if item.handles is None else item.handles
     if handles:
         what += ", handles %d" % handles
+    cut = getattr(item, "cut", None)
+    if cut is not None and cut.cut_in is not None:
+        what += ", cut %d-%d%s (%s)" % (cut.cut_in, cut.cut_out,
+                                        " #%s" % cut.order if cut.order is not None else "",
+                                        cut.method or cut.source)
     if item.scope:
         what += ", scope: %s" % (item.scope if len(item.scope) <= 40 else item.scope[:37] + "...")
     return what

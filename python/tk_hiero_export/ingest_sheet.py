@@ -12,6 +12,8 @@
 #   Scope of Work               also written to the Shot (review_scope_field)
 #   Submitting For              e.g. "WIP", "Final", "Tech check"
 #   Status, Task Template, Handles
+#   Cut In, Cut Out, Cut Order   the editorial range (else from a cut list or
+#                                the handles)
 #   anything else               becomes a slate token: "Vendor" -> __VENDOR__,
 #                               "Episode" -> __EPISODE__, "Lens Info" ->
 #                               __LENS_INFO__
@@ -37,6 +39,9 @@ ALIASES = {
     "status": ("status", "shotstatus"),
     "task_template": ("tasktemplate", "template"),
     "handles": ("handles", "handle"),
+    "cut_in": ("cutin", "cutinframe", "cutstart"),
+    "cut_out": ("cutout", "cutoutframe", "cutend"),
+    "cut_order": ("cutorder", "editorder", "order"),
 }
 _NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"

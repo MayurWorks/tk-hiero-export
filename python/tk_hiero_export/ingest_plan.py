@@ -47,18 +47,27 @@ class PlanItem(object):
         self.scope = None               # scope of work (shot sheet) -> Shot + slate
         self.slate = {}                 # extra slate tokens (shot sheet columns)
         self.sheet_errors = []          # shot sheet values ShotGrid would refuse
+        self.qc = None                  # plate_qc.QcResult
+        self.cut = None                 # cutlist.CutInfo from an editor's cut list / sheet
+        self.cut_errors = []            # the cut list and the plate disagree
+        self.cut_notes = []
 
     @property
     def errors(self):
-        return self.own_errors + self.sheet_errors + [
-            f.message for f in self.findings if f.level == "error"]
+        return self.own_errors + self.sheet_errors + self.cut_errors + [
+            f.message for f in self.findings if f.level == "error"] + (
+            ["QC: " + e for e in self.qc.errors] if self.qc else [])
 
     @property
     def notes(self):
-        return self.own_notes + [
+        return self.own_notes + self.cut_notes + [
             f.message for f in self.findings
             if f.level == "warning" and f.message != _NEW_SHOT_NOTE
-        ]
+        ] + (["QC: " + w for w in self.qc.warnings] if self.qc else [])
+
+    @property
+    def qc_summary(self):
+        return self.qc.summary() if self.qc else ""
 
     @property
     def ok(self):

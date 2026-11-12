@@ -1,0 +1,22 @@
+# systemd unit for the SlateX ingest watch folder.
+#   sudo cp sx-ingest-watch.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sx-ingest-watch
+#   journalctl -u sx-ingest-watch -f
+#
+# Run it as a pipeline user that can write to the dropbox and the project
+# folders. The script key file must be readable by that user only (chmod 600).
+[Unit]
+Description=SlateX ingest watch folder (storm)
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pipeline
+Environment=SHOTGUN_HOME=/home/pipeline/.shotgun
+ExecStart=/apps/shotgun/repos/NFA/tk-hiero-export/bin/sx-ingest watch /OSMOR/jobs/SlateX/ingest_dropbox/storm --project storm --sg-env /home/pipeline/.sx/ingest.env
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -20,13 +20,16 @@ from sgtk.platform.qt import QtCore, QtGui
 try:
     from . import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
     from . import fast_ingest, ingest_sheet, review_dispatch, review_job
+    from . import cutlist, ingest_report, ingest_service
 except ImportError:  # pragma: no cover - tests load the modules flat
     import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
     import fast_ingest, ingest_sheet, review_dispatch, review_job
+    import cutlist, ingest_report, ingest_service
 
 COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",
-           "Scope of work", "Notes / result"]
-C_USE, C_SEQ, C_SHOT, C_FRAMES, C_SIZE, C_MATCH, C_STATUS, C_TEMPLATE, C_SCOPE, C_NOTES = range(10)
+           "Scope of work", "QC", "Cut", "Notes / result"]
+(C_USE, C_SEQ, C_SHOT, C_FRAMES, C_SIZE, C_MATCH, C_STATUS, C_TEMPLATE, C_SCOPE, C_QC, C_CUT,
+ C_NOTES) = range(12)
 ITEM_ROLE = QtCore.Qt.UserRole + 1
 KEEP = "(keep)"
 DEFAULT = "(app default)"
@@ -46,6 +49,14 @@ def _nuke_from_executable():
     exe = os.path.realpath(sys.executable or "")
     name = os.path.basename(exe).lower()
     return exe if name.startswith("nuke") and os.access(exe, os.X_OK) else None
+
+
+def _cut_text(item):
+    cut = getattr(item, "cut", None)
+    if cut is None or cut.cut_in is None:
+        return ""
+    order = "#%s " % cut.order if cut.order is not None else ""
+    return "%s%d-%d (%s)" % (order, cut.cut_in, cut.cut_out, cut.method or cut.source or "")
 
 
 def review_worker_log(job_path):
@@ -155,10 +166,18 @@ class IngestPanel(QtGui.QWidget):
             "Sequence, Scope of Work, Submitting For, Status, Task Template, Handles "
             "and any slate columns (Episode, Vendor, Notes...).")
         add_sheet.clicked.connect(self._pick_sheet)
+        add_cut = QtGui.QPushButton("Load cut list...")
+        add_cut.setToolTip(
+            "An editor's EDL, Premiere / Resolve XML, FCPX XML or OTIO: cut order, cut in/out "
+            "(by the plate's timecode when it has one) and re-cuts for the shots in the table. "
+            "Shots in the edit that are not in the table are looked for under "
+            "ingest_plate_roots and the last folder you added.")
+        add_cut.clicked.connect(self._pick_cut_list)
         row = QtGui.QHBoxLayout()
         row.addWidget(add_sel)
         row.addWidget(add_dir)
         row.addWidget(add_sheet)
+        row.addWidget(add_cut)
         left = QtGui.QVBoxLayout()
         left.addWidget(QtGui.QLabel("EXR files / folders (drag & drop works too)"))
         left.addWidget(self._tree)
@@ -206,11 +225,15 @@ class IngestPanel(QtGui.QWidget):
         retry.clicked.connect(self.retry_failed_movs)
         show_log = QtGui.QPushButton("Open MOV log")
         show_log.clicked.connect(self.open_mov_log)
+        show_report = QtGui.QPushButton("Open report")
+        show_report.setToolTip("The last ingest's report: QC, cut, results and MOVs per shot.")
+        show_report.clicked.connect(self.open_report)
         bar = QtGui.QHBoxLayout()
         bar.addWidget(QtGui.QLabel("Review MOVs:"))
         bar.addWidget(test)
         bar.addWidget(retry)
         bar.addWidget(show_log)
+        bar.addWidget(show_report)
         bar.addStretch(1)
         return bar
 
@@ -271,6 +294,17 @@ class IngestPanel(QtGui.QWidget):
         if getattr(self, "_fast_timer", None) is not None and not self._fast_timer.isActive():
             self._fast["started"] = time.time()
             self._fast_timer.start()
+
+    def open_report(self):
+        path = getattr(self, "_last_report", None)
+        if not path:
+            self._say("no ingest report yet in this session")
+            return
+        self._say("report: %s" % path)
+        try:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+        except Exception:
+            pass
 
     def open_mov_log(self):
         path = getattr(self, "_mov_log", None)
@@ -402,20 +436,18 @@ class IngestPanel(QtGui.QWidget):
     def dropEvent(self, event):
         paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
         sheets = [p for p in paths if p.lower().endswith(SHEET_EXTENSIONS)]
+        cuts = [p for p in paths if p.lower().endswith(cutlist.EXTENSIONS)]
         for sheet in sheets:
             self.load_sheet(sheet)
-        self.add_paths([p for p in paths if p not in sheets])
+        self.add_paths([p for p in paths if p not in sheets and p not in cuts])
+        for cut in cuts:
+            self.load_cut_list(cut)
 
     def _check_choices(self, items):
         """Statuses and task templates ShotGrid does not have stop the row
         (one bad value would fail the whole batch of new Shots)."""
-        statuses, templates = self._choices["statuses"], self._choices["templates"]
+        ingest_service.check_choices(items, self._choices)
         for it in items:
-            it.sheet_errors = []
-            if it.shot_status and statuses and it.shot_status not in statuses:
-                it.sheet_errors.append("status '%s' is not a ShotGrid Shot status" % it.shot_status)
-            if it.task_template and templates and it.task_template not in templates:
-                it.sheet_errors.append("task template '%s' not found" % it.task_template)
             if it.sheet_errors:
                 it.status = ingest_plan.PROBLEM
 
@@ -430,40 +462,26 @@ class IngestPanel(QtGui.QWidget):
 
     def load_sheet(self, path):
         """One row per shot from a .csv / .xlsx: the plate, the names, the
-        status / template / handles and the slate details."""
-        try:
-            rows, problems = ingest_sheet.load(path, ingest_scan.find_sequences)
-        except Exception as exc:
-            self._say("shot sheet %s not read: %s" % (os.path.basename(path), exc))
-            return
-        for line in problems:
-            self._say("sheet: " + line)
-        known = set(i.sequence.pattern for i in self._items)
-        rows = [r for r in rows if r.sequence.pattern not in known]
-        if not rows:
-            self._say("shot sheet %s: nothing new to add" % os.path.basename(path))
-            return
+        status / template / handles / cut and the slate details."""
         try:
             planner = self._make_planner()
         except Exception as exc:
             self._say("cannot reach ShotGrid: %s" % exc)
             return
+        try:
+            items, problems = ingest_service.items_from_sheet(
+                path, planner, [i.sequence.pattern for i in self._items],
+                self._combo_value(self._bulk_status) or None,
+                self._combo_value(self._bulk_template) or None)
+        except Exception as exc:
+            self._say("shot sheet %s not read: %s" % (os.path.basename(path), exc))
+            return
+        for line in problems:
+            self._say("sheet: " + line)
+        if not items:
+            self._say("shot sheet %s: nothing new to add" % os.path.basename(path))
+            return
         self._planner = planner
-        items = planner.build([r.sequence for r in rows])
-        bulk_status = self._combo_value(self._bulk_status) or None
-        bulk_template = self._combo_value(self._bulk_template) or None
-        for item, row in zip(items, rows):
-            f = row.fields
-            planner.evaluate(item, shot_code=f["shot"], sequence_code=f.get("sequence") or None)
-            item.shot_status = f.get("status") or bulk_status
-            item.task_template = f.get("task_template") or bulk_template
-            item.handles = ingest_sheet.parse_handles(f.get("handles"))
-            item.scope = f.get("scope") or None
-            item.slate = dict(row.slate)
-            item.source = "sheet row %d" % row.number
-            if f.get("handles") and item.handles is None:
-                item.own_notes.append("handles '%s' is not a number, run-wide handles used"
-                                      % f["handles"])
         self._items.extend(items)
         self._check_choices(items)
         planner.evaluate_all(self._items)
@@ -471,25 +489,101 @@ class IngestPanel(QtGui.QWidget):
         self._say("shot sheet %s: %d shot(s) added%s" % (
             os.path.basename(path), len(items),
             ", %d row(s) skipped" % len(problems) if problems else ""))
+        self._start_qc(items)
         if self._auto.isChecked():
             QtCore.QTimer.singleShot(0, self.start)
 
-    def _add_selected(self):
-        paths = [self._model.filePath(i) for i in self._tree.selectionModel().selectedRows(0)]
-        self.add_paths(paths)
+    def _pick_cut_list(self):
+        start = self._prefs.get("last_cut_folder", "") or self._prefs.get("last_folder", "") or ""
+        path = QtGui.QFileDialog.getOpenFileName(
+            self, "Load cut list", start, "Cut lists (*.edl *.xml *.fcpxml *.otio)")
+        path = path[0] if isinstance(path, (tuple, list)) else path
+        if path:
+            self._prefs.set("last_cut_folder", os.path.dirname(path))
+            self.load_cut_list(path)
 
-    def _add_folder(self):
-        start = self._prefs.get("last_folder", "") or ""
-        folder = QtGui.QFileDialog.getExistingDirectory(self, "Add folder of EXR plates", start)
-        if folder:
-            self.add_paths([folder])
-
-    def clear(self):
-        if self._running:
+    def load_cut_list(self, path):
+        """Put the table's shots on the editor's cut; add the edit's other
+        shots when their plates are found."""
+        try:
+            planner = self._planner or self._make_planner()
+        except Exception as exc:
+            self._say("cannot reach ShotGrid: %s" % exc)
             return
-        self._items, self._results = [], {}
-        self._table.setRowCount(0)
-        self._progress.setValue(0)
+        self._planner = planner
+        roots = [r for r in (self._app.get_setting("ingest_plate_roots") or "").split(os.pathsep) if r]
+        last = self._prefs.get("last_folder", "") or ""
+        if last and os.path.isdir(last):
+            roots.append(os.path.dirname(last.rstrip("/")) or last)
+        fps = float(self._project_expect().get("fps") or self._app.get_setting("ingest_edit_fps") or 24)
+        handles = self.options().handles or self._app.get_setting("ingest_default_handles") or 0
+        try:
+            cut, new_items, unmatched = ingest_service.apply_cut_list(
+                path, self._items, planner, handles, roots, fps)
+        except Exception as exc:
+            self._say("cut list %s not read: %s" % (os.path.basename(path), exc))
+            return
+        status = self._combo_value(self._bulk_status) or None
+        template = self._combo_value(self._bulk_template) or None
+        for item in new_items:
+            item.shot_status, item.task_template = status, template
+        self._items.extend(new_items)
+        planner.evaluate_all(self._items)
+        self._refresh()
+        on_cut = len([i for i in self._items if i.cut is not None])
+        self._say("cut list %s (%s, %g fps, %d events): %d shot(s) on the cut, %d added from disk"
+                  % (cut.name, cut.format, cut.fps, len(cut.events), on_cut, len(new_items)))
+        for event in unmatched:
+            self._say("  in the cut but no plate here: event %d %s (%d frames)" % (
+                event.index, event.shot or event.name or "?", event.duration))
+        self._last_cut = cut
+        self._last_unmatched = unmatched
+        self._start_qc(new_items)
+
+    # -- plate QC ---------------------------------------------------------------------
+    def _project_expect(self):
+        if getattr(self, "_expect", None) is None:
+            try:
+                self._expect = ingest_service.project_expect(self._app.shotgun, self._app.context.project)
+            except Exception:
+                self._expect = {}
+        return self._expect
+
+    def _start_qc(self, items):
+        """Plate QC in the background; the table fills in as it finishes."""
+        if not items or self._app.get_setting("ingest_qc") is False:
+            return
+        expect = self._project_expect()
+        settings = {"expected_first": self._app.get_setting("ingest_expected_first_frame")}
+        self._qc_running = True
+        state = {"done": False}
+
+        def work():
+            try:
+                ingest_service.run_qc(items, expect, settings)
+            finally:
+                state["done"] = True
+
+        def poll():
+            if not state["done"]:
+                return
+            timer.stop()
+            self._qc_running = False
+            if self._planner:
+                self._planner.evaluate_all(self._items)
+            self._refresh()
+            bad = [i for i in items if i.qc and i.qc.errors]
+            warn = [i for i in items if i.qc and i.qc.warnings and not i.qc.errors]
+            self._say("plate QC: %d plate(s), %d failed, %d with warnings" % (
+                len(items), len(bad), len(warn)))
+
+        timer = QtCore.QTimer(self)
+        timer.setInterval(500)
+        timer.timeout.connect(poll)
+        timer.start()
+        self._qc_timer = timer
+        threading.Thread(target=work, name="sx-plate-qc", daemon=True).start()
+        self._refresh()
 
     def add_paths(self, paths):
         if paths:
@@ -519,24 +613,13 @@ class IngestPanel(QtGui.QWidget):
         self._items.extend(new_items)
         planner.evaluate_all(self._items)
         self._refresh()
+        self._start_qc(new_items)
         if self._auto.isChecked():
             QtCore.QTimer.singleShot(0, self.start)
 
     def _make_planner(self):
-        app = self._app
-        rules = app.get_setting("ingest_sequence_rules") or None
-        if rules:  # custom rules come first, the built-in E<n> -> EP_<n> after them
-            rules = [dict(r) for r in rules] + list(ingest_naming.DEFAULT_RULES)
-        strip = app.get_setting("ingest_strip_suffix")
-        kwargs = {}
-        if rules:
-            kwargs["rules"] = rules
-        if strip is not None and strip != "":
-            kwargs["strip_suffix"] = strip
-        return ingest_plan.Planner(
-            ingest.load_shots(app), ingest.load_sequences(app),
-            ingest.settings_from_app(app), **kwargs
-        )
+        return ingest_service.make_planner(self._app.shotgun, self._app.context.project,
+                                           self._app.get_setting)
 
     # -- table ------------------------------------------------------------------
     def _refresh(self):
@@ -565,6 +648,10 @@ class IngestPanel(QtGui.QWidget):
                     C_STATUS: QtGui.QTableWidgetItem(it.shot_status or ""),
                     C_TEMPLATE: QtGui.QTableWidgetItem(it.task_template or ""),
                     C_SCOPE: QtGui.QTableWidgetItem(it.scope or ""),
+                    C_QC: QtGui.QTableWidgetItem(
+                        "checking..." if it.qc is None and getattr(self, "_qc_running", False)
+                        else it.qc_summary),
+                    C_CUT: QtGui.QTableWidgetItem(_cut_text(it)),
                     C_NOTES: QtGui.QTableWidgetItem(self._results.get(id(it), it.message)),
                 }
                 editable = (C_SEQ, C_SHOT, C_STATUS, C_TEMPLATE, C_SCOPE)
@@ -648,6 +735,9 @@ class IngestPanel(QtGui.QWidget):
     # -- running ----------------------------------------------------------------
     def start(self):
         if self._running:
+            return
+        if getattr(self, "_qc_running", False):
+            self._say("plate QC is still running - Ingest again when the QC column is filled")
             return
         self._remember()
         options = self.options()
@@ -817,6 +907,17 @@ class IngestPanel(QtGui.QWidget):
                 state["message"] = message
                 self._mov_log = getattr(dispatch, "last_log", None)
                 app.log_info("Fast ingest: %s" % message)
+                try:
+                    folder = os.path.join(dispatch.s.get("log_folder") or os.path.expanduser("~"),
+                                          "sx_ingest_reports", ingest_service.stamp())
+                    report = ingest_report.build(
+                        "Ingest %s" % ((app.context.project or {}).get("name") or ""),
+                        list(self._items), results, None, (), getattr(self, "_last_unmatched", []),
+                        getattr(self, "_last_cut", None), False, message)
+                    self._last_report = ingest_report.write(report, folder)
+                    app.log_info("Fast ingest report: %s" % self._last_report)
+                except Exception as exc:
+                    app.log_warning("Fast ingest report not written: %s" % exc)
             except Exception as exc:
                 app.log_exception("Fast ingest failed")
                 state["message"] = "fast ingest failed: %s" % exc
