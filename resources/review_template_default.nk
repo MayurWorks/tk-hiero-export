@@ -1,0 +1,59 @@
+Root {
+ inputs 0
+ first_frame __SLATE_FRAME__
+ last_frame __LAST__
+ fps __FPS__
+ format "1920 1080 0 0 1920 1080 1 HD_1080"
+ colorManagement __COLOR_MANAGEMENT__
+ OCIO_config __OCIO_CONFIG__
+}
+Constant {
+ inputs 0
+ channels rgb
+ color {0.02 0.02 0.02 1}
+ format "1920 1080 0 0 1920 1080 1 HD_1080"
+ name SlateBG
+}
+Text2 {
+ message "__PROJECT__   |   __SEQUENCE__   |   __SHOT__\n\nVERSION         __VERSION__\nPLATE           __PLATE_NAME__\nFRAMES          __FRAMES__\nHANDLES         __HANDLES__\nRESOLUTION      __RESOLUTION__   @ __FPS__ fps\nSUBMITTING FOR  __SUBMITTING_FOR__\n\nSCOPE OF WORK\n__SCOPE__\n\n__DATE__   __ARTIST__"
+ box {120 80 1800 1000}
+ xjustify left
+ yjustify top
+ global_font_scale 0.42
+ name SlateText
+}
+Read {
+ inputs 0
+ file "__PLATE__"
+ first __FIRST__
+ last __LAST__
+ origfirst __FIRST__
+ origlast __LAST__
+ before black
+ after black
+ colorspace "__READ_COLORSPACE__"
+ name PlateRead
+}
+Reformat {
+ format "1920 1080 0 0 1920 1080 1 HD_1080"
+ resize fit
+ black_outside true
+ name ToHD
+}
+Switch {
+ inputs 2
+ which {{"frame < __FIRST__"}}
+ name SlateSwitch
+}
+Write {
+ file "__MOV__"
+ file_type mov
+ mov64_codec h264
+ mov64_fps __FPS__
+ colorspace "__WRITE_COLORSPACE__"
+ first __SLATE_FRAME__
+ last __LAST__
+ use_limit true
+ create_directories true
+ name ReviewWrite
+}

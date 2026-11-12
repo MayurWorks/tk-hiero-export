@@ -10,15 +10,19 @@
 # This file is UI only: scanning, matching, tagging and running live in
 # ingest_scan / ingest_plan / ingest_options / ingest_timeline / ingest.
 
+import ast
 import os
+import threading
 import time
 
 from sgtk.platform.qt import QtCore, QtGui
 
 try:
     from . import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
+    from . import fast_ingest, review_dispatch, review_job
 except ImportError:  # pragma: no cover - tests load the modules flat
     import ingest, ingest_naming, ingest_options, ingest_plan, ingest_scan, ingest_timeline
+    import fast_ingest, review_dispatch, review_job
 
 COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",
            "Notes / result"]
@@ -29,6 +33,8 @@ DEFAULT = "(app default)"
 PRESET = "(preset)"
 POLL_MS = 1000
 POLL_TIMEOUT_S = 15 * 60
+MOV_WATCH_S = 3 * 60 * 60   # how long the panel keeps showing MOV progress
+MOV_DONE = ("done", "failed")
 SETTINGS_ORG, SETTINGS_APP = "SlateX", "tk-hiero-export-ingest"
 
 
@@ -206,13 +212,13 @@ class IngestPanel(QtGui.QWidget):
         self._cut_type = QtGui.QComboBox()
         self._cut_type.addItems([PRESET] + self._choices["cut_types"])
         self._set_combo(self._cut_type, p.get("cut_type", ""))
-        self._in_place = QtGui.QCheckBox("Plates in place (no copy)")
+        self._in_place = QtGui.QCheckBox("Fast ingest (plates in place, MOVs in background)")
         self._in_place.setToolTip(
-            "Full ingest (Shot, Cut, Nuke script, review MOV, Version) but the EXRs "
-            "are not copied: the files where they are become the Shot's plate. "
-            "Only for plates already in their final location.")
-        self._in_place.setChecked(
-            p.get("in_place", bool(self._app.get_setting("ingest_plates_in_place")), bool))
+            "Seconds per plate: Shot, cut, handles, status, template, folders, plate, "
+            "Version and Cut are made straight away, the EXRs stay where they are, and "
+            "the review MOVs (slate + plate, HD) render in the background and upload to "
+            "their Versions. Untick for the full Hiero export, which copies the plates.")
+        self._in_place.setChecked(p.get("fast", bool(self._app.get_setting("ingest_fast")), bool))
         self._dry_run = QtGui.QCheckBox("Dry run (preview only)")
         self._dry_run.setChecked(p.get("dry_run", bool(self._app.get_setting("ingest_dry_run")), bool))
         self._auto = QtGui.QCheckBox("Ingest when plates are added")
@@ -273,7 +279,7 @@ class IngestPanel(QtGui.QWidget):
         p.set("start", self._start.value())
         p.set("cut_type", self._combo_value(self._cut_type))
         p.set("dry_run", self._dry_run.isChecked())
-        p.set("in_place", self._in_place.isChecked())
+        p.set("fast", self._in_place.isChecked())
 
     # -- input ------------------------------------------------------------------
     def dragEnterEvent(self, event):
@@ -463,6 +469,9 @@ class IngestPanel(QtGui.QWidget):
         if options.dry_run:
             self._preview(todo, options)
             return
+        if options.in_place:
+            self._start_fast(todo, options)
+            return
 
         self._running = True
         self._go.setEnabled(False)
@@ -472,8 +481,7 @@ class IngestPanel(QtGui.QWidget):
         for it in todo:
             self._results[id(it)] = "queued"
         try:
-            sequences, failed = ingest_timeline.build_sequences(
-                todo, self._say, in_place=options.in_place)
+            sequences, failed = ingest_timeline.build_sequences(todo, self._say)
             for it, why in failed:
                 self._results[id(it)] = "failed: timeline: %s" % why
             self._todo = [i for i in todo if i not in [f[0] for f in failed]]
@@ -494,6 +502,185 @@ class IngestPanel(QtGui.QWidget):
         self._poll_started = time.time()
         self._timer.start()
         self._say("ingest started for %d plate(s)" % len(self._todo))
+
+    # -- fast ingest ----------------------------------------------------------------
+    def _fast_config(self, options):
+        app = self._app
+        import sgtk
+
+        try:
+            task_filter = ast.literal_eval(app.get_setting("default_task_filter", "[]") or "[]")
+        except (ValueError, SyntaxError):
+            task_filter = []
+        user = None
+        try:
+            user = sgtk.util.get_current_user(app.sgtk)
+        except Exception:
+            pass
+        template_path = app.get_setting("review_template_nk") or ""
+        return user, {
+            "plate_type": app.get_setting("exr_plate_published_file_type"),
+            "mov_template": app.get_template("template_plate_path"),
+            "default_template": app.get_setting("default_task_template") or None,
+            "task_filter": task_filter,
+            "handles": options.handles or 0,
+            "create_cut": bool(app.get_setting("ingest_create_cut")),
+            "cut_type": options.cut_type,
+            "scope_field": app.get_setting("review_scope_field") or None,
+            "submitting_for": app.get_setting("review_submitting_for"),
+            "artist": (user or {}).get("name"),
+            "review": {
+                "template_text": review_job.load_template(template_path),
+                "ocio_config": app.get_setting("review_ocio_config"),
+                "read_colorspace": app.get_setting("review_read_colorspace"),
+                "write_colorspace": app.get_setting("review_write_colorspace"),
+            },
+        }
+
+    def _dispatch_settings(self):
+        app = self._app
+        import sgtk
+
+        core = os.path.dirname(os.path.dirname(os.path.abspath(sgtk.__file__)))
+        home = os.path.expanduser("~")
+        session = None
+        try:
+            session = sgtk.authentication.serialize_user(sgtk.get_authenticated_user())
+        except Exception as exc:
+            app.log_warning("Fast ingest: could not hand the ShotGrid login to the "
+                            "MOV worker: %s" % exc)
+        try:
+            import nuke
+
+            nuke_exe = getattr(nuke, "EXE_PATH", None)
+            nuke_version = "%s.%s" % (nuke.NUKE_VERSION_MAJOR, nuke.NUKE_VERSION_MINOR)
+        except Exception:
+            nuke_exe, nuke_version = None, None
+        try:
+            log_folder = sgtk.LogManager().log_folder
+        except Exception:
+            log_folder = os.path.join(home, ".shotgun", "logs")
+        return {
+            "mode": app.get_setting("review_render_on"),
+            "workers": app.get_setting("review_workers") or 4,
+            "nuke": app.get_setting("review_nuke") or nuke_exe or None,
+            "nuke_args": app.get_setting("review_nuke_args") or "-x",
+            "python": review_dispatch.find_python(app.get_setting("review_python") or ""),
+            "core": core,
+            "session": session,
+            "log_folder": log_folder,
+            "deadlinecommand": review_dispatch.find_deadlinecommand(),
+            "sg_env": app.get_setting("review_deadline_sg_env") or None,
+            "farm_python": app.get_setting("review_deadline_python") or "python3",
+            "farm_core": "" if core.startswith(home) else core,
+            "nuke_version": nuke_version,
+            "pool": app.get_setting("review_deadline_pool"),
+            "group": app.get_setting("review_deadline_group"),
+            "project": (app.context.project or {}).get("name"),
+        }
+
+    def _start_fast(self, todo, options):
+        """Shots, plates, Versions and Cuts in a background thread (the panel
+        stays live), then the MOV jobs are handed to Deadline or the local
+        worker. _poll_fast shows the progress."""
+        self._running = True
+        self._go.setEnabled(False)
+        self._todo = todo
+        self._fast = {"done": False, "jobs": {}, "message": None, "started": time.time()}
+        self._progress.setRange(0, len(todo))
+        self._progress.setValue(0)
+        for it in todo:
+            self._results[id(it)] = "queued"
+        try:
+            user, config = self._fast_config(options)
+            dispatch = review_dispatch.Dispatch(self._dispatch_settings(), log=self._app.log_info)
+        except Exception as exc:
+            self._app.log_exception("Fast ingest could not start")
+            for it in todo:
+                self._results[id(it)] = "failed: %s" % exc
+            self._finish("fast ingest could not start: %s" % exc)
+            return
+        app = self._app
+        state = self._fast
+
+        def work():
+            try:
+                engine = fast_ingest.FastIngest(
+                    app.sgtk.shotgun, app.sgtk, __import__("sgtk"), app.context.project,
+                    config, user=user, logger=ingest.AppLogger(app))
+
+                def progress(result):
+                    self._results[id(result.item)] = ("ok: " if result.ok else "") + result.message
+
+                results = engine.run(todo, progress)
+                for r in results:
+                    self._results[id(r.item)] = ("ok: " if r.ok else "") + r.message
+                    if r.job:
+                        state["jobs"][id(r.item)] = r.job
+                where, message = dispatch.run(list(state["jobs"].values()), review_job.read_job)
+                state["message"] = message
+                app.log_info("Fast ingest: %s" % message)
+            except Exception as exc:
+                app.log_exception("Fast ingest failed")
+                state["message"] = "fast ingest failed: %s" % exc
+                for it in todo:
+                    if self._results.get(id(it)) in (None, "queued"):
+                        self._results[id(it)] = "failed: %s" % exc
+            finally:
+                state["done"] = True
+
+        self._fast_timer = QtCore.QTimer(self)
+        self._fast_timer.setInterval(2000)
+        self._fast_timer.timeout.connect(self._poll_fast)
+        self._fast_timer.start()
+        threading.Thread(target=work, name="sx-fast-ingest", daemon=True).start()
+        self._refresh()
+        self._say("fast ingest started for %d plate(s)" % len(todo))
+
+    def _poll_fast(self):
+        state = self._fast
+        finished_rows = 0
+        for it in self._todo:
+            text = self._results.get(id(it), "")
+            job_path = state["jobs"].get(id(it))
+            if job_path:
+                try:
+                    job = review_job.read_job(job_path)
+                    mov = job.get("state")
+                    if mov == "failed":
+                        mov += ": %s" % (job.get("error") or "see log")
+                    text = text.split(" | MOV")[0] + " | MOV " + mov
+                    self._results[id(it)] = text
+                except (IOError, OSError, ValueError):
+                    pass
+            if text and text != "queued":
+                finished_rows += 1
+            row = self._row_of(it)
+            if row is not None and self._table.item(row, C_NOTES) is not None:
+                self._building = True
+                self._table.item(row, C_NOTES).setText(text)
+                self._building = False
+        self._progress.setValue(finished_rows)
+        if not state["done"]:
+            return
+        if state.get("message") and not state.get("said"):
+            state["said"] = True
+            self._running = False
+            self._go.setEnabled(True)
+            self._say(state["message"])
+        pending = [p for p in state["jobs"].values() if self._job_state(p) not in MOV_DONE]
+        if not pending or time.time() - state["started"] > MOV_WATCH_S:
+            self._fast_timer.stop()
+            self._finish("fast ingest done" + ("" if not state["jobs"] else
+                         "; MOVs: %d done" % sum(1 for p in state["jobs"].values()
+                                                 if self._job_state(p) == "done")))
+
+    @staticmethod
+    def _job_state(path):
+        try:
+            return review_job.read_job(path).get("state")
+        except (IOError, OSError, ValueError):
+            return None
 
     def _orphan_checks(self, todo):
         """Block plates whose shot code belongs to a deleted Shot that still
@@ -531,8 +718,9 @@ class IngestPanel(QtGui.QWidget):
         and warn about plates outside project storage. Returns what can run."""
         if not options.in_place:
             return todo
-        preset = ingest.ensure_preset(self._app)
-        properties = preset.properties() if preset is not None else {}
+        # fast ingest has no Hiero export: only the panel's own start frame
+        # can renumber the shot
+        properties = {}
         blocked = dict((id(i), why) for i, why in
                        ingest_options.renumber_conflicts(properties, todo, options))
         for it in todo:
@@ -548,8 +736,14 @@ class IngestPanel(QtGui.QWidget):
     def _preview(self, todo, options):
         for it in self._items:
             self._results.pop(id(it), None)
+        where = None
+        if options.in_place:
+            where = review_dispatch.Dispatch(self._dispatch_settings()).where()[0] \
+                or "nowhere (see settings)"
         for it in todo:
-            self._results[id(it)] = "dry run: " + ingest_options.describe(it, options)
+            line = fast_ingest.describe(it, options, where) if options.in_place \
+                else ingest_options.describe(it, options)
+            self._results[id(it)] = "dry run: " + line
         new_shots = sum(1 for i in todo if i.status != ingest_plan.EXISTS)
         new_seqs = len(set(i.sequence_code for i in todo
                            if i.status == ingest_plan.NEW_SHOT_AND_SEQUENCE))

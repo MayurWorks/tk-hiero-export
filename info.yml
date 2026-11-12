@@ -38,13 +38,109 @@ configuration:
                      choice is remembered and wins over this.
         default_value: ""
 
-    ingest_plates_in_place:
+    ingest_fast:
         type: bool
-        description: Start the panel with "Plates in place" ticked. The full ingest
-                     runs (Shot, Cut, Nuke script, review MOV, Version) but the EXR
-                     frames are not copied; the files where they are become the
-                     Shot's plate. Only for plates already in their final location.
-        default_value: false
+        description: Start the panel with "Fast ingest" ticked. The plates are used
+                     where they are (no copy, no Hiero export); Sequence, Shot, cut,
+                     handles, status, task template, folders, plate PublishedFile,
+                     Version and Cut are made in seconds, and the review MOVs (slate
+                     frame + plate, HD) render in the background and upload to their
+                     Versions. Only for plates already in their final location.
+        default_value: true
+
+    review_render_on:
+        type: str
+        description: Where fast-ingest MOVs render. "auto" = Deadline when
+                     deadlinecommand is found and review_deadline_sg_env is set,
+                     otherwise this workstation; "local"; "deadline".
+        default_value: auto
+
+    review_workers:
+        type: int
+        description: MOVs rendered at once on the workstation. Each one is a Nuke
+                     render process and takes a Nuke render licence.
+        default_value: 4
+
+    review_template_nk:
+        type: str
+        description: "Nuke script the review MOVs are made from (slate + plate), with
+                     __TOKEN__ placeholders: __PLATE__ __MOV__ __FIRST__ __LAST__
+                     __SLATE_FRAME__ __FPS__ __SHOT__ __SEQUENCE__ __PROJECT__
+                     __VERSION__ __SCOPE__ __SUBMITTING_FOR__ __FRAMES__ __HANDLES__
+                     __RESOLUTION__ __DATE__ __ARTIST__ __READ_COLORSPACE__
+                     __WRITE_COLORSPACE__ __OCIO_CONFIG__ (see review_job.py). Its
+                     Write node must be named ReviewWrite. Empty = the built-in one."
+        default_value: ""
+
+    review_ocio_config:
+        type: str
+        description: OCIO config of the review MOV script (Nuke built-in name or path).
+        default_value: aces_1.2
+
+    review_read_colorspace:
+        type: str
+        description: Colorspace of the plates.
+        default_value: "ACES - ACEScg"
+
+    review_write_colorspace:
+        type: str
+        description: Colorspace of the review MOV.
+        default_value: "Output - Rec.709"
+
+    review_scope_field:
+        type: str
+        description: Shot field shown as "Scope of work" on the slate. Empty = none.
+        default_value: description
+
+    review_submitting_for:
+        type: str
+        description: '"Submitting for" text on the slate of ingested plates.'
+        default_value: Plate ingest
+
+    review_nuke:
+        type: str
+        description: Nuke executable that renders the MOVs on the workstation.
+                     Empty = the Nuke running Hiero.
+        default_value: ""
+
+    review_nuke_args:
+        type: str
+        description: Nuke flags for the render. "-x" takes a render licence; add
+                     " -i" to use an interactive licence instead.
+        default_value: "-x"
+
+    review_python:
+        type: str
+        description: Python that runs the background MOV worker on the workstation.
+                     Empty = /opt/Shotgun/Python3/bin/python, else python3.
+        default_value: ""
+
+    review_deadline_sg_env:
+        type: str
+        description: File readable by the farm with SHOTGRID_URL, SCRIPT_NAME and
+                     SHOTGRID_API_KEY (and SHOTGRID_HTTP_PROXY) lines, used by the
+                     farm job that uploads each MOV. Without it MOVs render locally.
+        default_value: ""
+
+    review_deadline_python:
+        type: str
+        description: Python on the farm nodes that runs the upload job.
+        default_value: python3
+
+    review_deadline_pool:
+        type: str
+        description: Deadline pool for the MOV jobs. Empty = Deadline's default.
+        default_value: ""
+
+    review_deadline_group:
+        type: str
+        description: Deadline group for the MOV jobs. Empty = Deadline's default.
+        default_value: ""
+
+    ingest_create_cut:
+        type: bool
+        description: Fast ingest makes one Cut per Sequence with a CutItem per Shot.
+        default_value: true
 
     ingest_dry_run:
         type: bool

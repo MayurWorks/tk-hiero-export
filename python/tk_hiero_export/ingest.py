@@ -49,6 +49,12 @@ class AppLogger(object):
     def error(self, msg):
         self._app.log_error(msg)
 
+    def debug(self, msg):
+        self._app.log_debug(msg)
+
+    def exception(self, msg):
+        self._app.log_exception(msg)
+
 
 # --------------------------------------------------------------------------
 # gathering
