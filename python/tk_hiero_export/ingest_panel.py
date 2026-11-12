@@ -25,8 +25,8 @@ except ImportError:  # pragma: no cover - tests load the modules flat
     import fast_ingest, ingest_sheet, review_dispatch, review_job
 
 COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",
-           "Notes / result"]
-C_USE, C_SEQ, C_SHOT, C_FRAMES, C_SIZE, C_MATCH, C_STATUS, C_TEMPLATE, C_NOTES = range(9)
+           "Scope of work", "Notes / result"]
+C_USE, C_SEQ, C_SHOT, C_FRAMES, C_SIZE, C_MATCH, C_STATUS, C_TEMPLATE, C_SCOPE, C_NOTES = range(10)
 ITEM_ROLE = QtCore.Qt.UserRole + 1
 KEEP = "(keep)"
 DEFAULT = "(app default)"
@@ -37,6 +37,19 @@ MOV_WATCH_S = 3 * 60 * 60   # how long the panel keeps showing MOV progress
 MOV_DONE = ("done", "failed")
 SETTINGS_ORG, SETTINGS_APP = "SlateX", "tk-hiero-export-ingest"
 SHEET_EXTENSIONS = (".csv", ".xlsx", ".xlsm")
+
+
+def _nuke_from_executable():
+    """The Nuke binary running this Hiero (Hiero is Nuke started with --hiero)."""
+    import sys
+
+    exe = os.path.realpath(sys.executable or "")
+    name = os.path.basename(exe).lower()
+    return exe if name.startswith("nuke") and os.access(exe, os.X_OK) else None
+
+
+def review_worker_log(job_path):
+    return os.path.splitext(job_path)[0] + ".render.log"
 
 
 class ChoiceDelegate(QtGui.QStyledItemDelegate):
@@ -176,11 +189,103 @@ class IngestPanel(QtGui.QWidget):
         right.addWidget(self._progress)
         self._log = QtGui.QPlainTextEdit()
         self._log.setReadOnly(True)
-        self._log.setMaximumHeight(120)
+        self._log.setMaximumHeight(140)
         right.addWidget(self._log)
+        right.addLayout(self._build_mov_bar())
         widget = QtGui.QWidget()
         widget.setLayout(right)
         return widget
+
+    def _build_mov_bar(self):
+        test = QtGui.QPushButton("Test MOV render")
+        test.setToolTip("Renders a sample review MOV (slate + colour bars) with this "
+                        "workstation's Nuke, without ShotGrid, and reports what happened.")
+        test.clicked.connect(self.test_mov_render)
+        retry = QtGui.QPushButton("Retry failed MOVs")
+        retry.setToolTip("Renders and uploads again every MOV of this panel's last run that failed.")
+        retry.clicked.connect(self.retry_failed_movs)
+        show_log = QtGui.QPushButton("Open MOV log")
+        show_log.clicked.connect(self.open_mov_log)
+        bar = QtGui.QHBoxLayout()
+        bar.addWidget(QtGui.QLabel("Review MOVs:"))
+        bar.addWidget(test)
+        bar.addWidget(retry)
+        bar.addWidget(show_log)
+        bar.addStretch(1)
+        return bar
+
+    # -- review MOV tools -------------------------------------------------------------
+    def test_mov_render(self):
+        settings = self._dispatch_settings()
+        if not settings.get("nuke"):
+            self._say("Test MOV render: no Nuke executable found; set review_nuke")
+            return
+        folder = os.path.join(settings["log_folder"], "sx_review_selftest")
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+        cmd = review_dispatch.Dispatch(settings).selftest_command(folder)
+        self._say("Test MOV render: %s" % " ".join(cmd))
+        app, say = self._app, []
+
+        def work():
+            import subprocess
+
+            try:
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                      universal_newlines=True,
+                                      env=review_dispatch.review_worker.clean_env())
+                lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+                ok = [line for line in lines if "SELFTEST OK" in line]
+                say.append(ok[-1] if ok else "Test MOV render FAILED (exit %s):\n%s" % (
+                    proc.returncode, "\n".join(lines[-12:])))
+                app.log_info("SX review self-test output:\n%s" % (proc.stdout or ""))
+            except Exception as exc:
+                say.append("Test MOV render could not start Nuke: %s" % exc)
+
+        def report():
+            if say:
+                self._say(say.pop())
+                timer.stop()
+
+        timer = QtCore.QTimer(self)
+        timer.setInterval(1000)
+        timer.timeout.connect(report)
+        timer.start()
+        threading.Thread(target=work, name="sx-review-selftest", daemon=True).start()
+
+    def _last_jobs(self):
+        state = getattr(self, "_fast", None) or {}
+        return list((state.get("jobs") or {}).values())
+
+    def retry_failed_movs(self):
+        failed = [p for p in self._last_jobs() if self._job_state(p) == "failed"]
+        if not failed:
+            self._say("no failed MOV in this panel's last run")
+            return
+        for path in failed:
+            review_job.reset(path)
+        dispatch = review_dispatch.Dispatch(self._dispatch_settings(), log=self._app.log_info)
+        where, message = dispatch.run(failed, review_job.read_job)
+        self._mov_log = getattr(dispatch, "last_log", None) or getattr(self, "_mov_log", None)
+        self._say("retry: " + message)
+        if getattr(self, "_fast_timer", None) is not None and not self._fast_timer.isActive():
+            self._fast["started"] = time.time()
+            self._fast_timer.start()
+
+    def open_mov_log(self):
+        path = getattr(self, "_mov_log", None)
+        jobs = self._last_jobs()
+        if jobs:
+            self._say("per-shot Nuke output: <MOV folder>/<name>.job.render.log, e.g. %s"
+                      % review_worker_log(jobs[0]))
+        if not path:
+            self._say("no MOV log yet in this session")
+            return
+        self._say("MOV log: %s" % path)
+        try:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+        except Exception:
+            pass
 
     def _build_bulk_bar(self):
         self._select_all = QtGui.QCheckBox("Select all")
@@ -459,9 +564,10 @@ class IngestPanel(QtGui.QWidget):
                     C_MATCH: QtGui.QTableWidgetItem(it.status),
                     C_STATUS: QtGui.QTableWidgetItem(it.shot_status or ""),
                     C_TEMPLATE: QtGui.QTableWidgetItem(it.task_template or ""),
+                    C_SCOPE: QtGui.QTableWidgetItem(it.scope or ""),
                     C_NOTES: QtGui.QTableWidgetItem(self._results.get(id(it), it.message)),
                 }
-                editable = (C_SEQ, C_SHOT, C_STATUS, C_TEMPLATE)
+                editable = (C_SEQ, C_SHOT, C_STATUS, C_TEMPLATE, C_SCOPE)
                 for c, cell in cells.items():
                     if c not in editable and c != C_USE:
                         cell.setFlags(QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable)
@@ -492,6 +598,9 @@ class IngestPanel(QtGui.QWidget):
         c = cell.column()
         if c == C_USE:
             it.enabled = cell.checkState() == QtCore.Qt.Checked
+            return
+        if c == C_SCOPE:
+            it.scope = cell.text().strip() or None
             return
         if c in (C_STATUS, C_TEMPLATE):
             if c == C_STATUS:
@@ -604,6 +713,7 @@ class IngestPanel(QtGui.QWidget):
         except Exception:
             pass
         template_path = app.get_setting("review_template_nk") or ""
+        core = os.path.dirname(os.path.dirname(os.path.abspath(sgtk.__file__)))
         return user, {
             "plate_type": app.get_setting("exr_plate_published_file_type"),
             "mov_template": app.get_template("template_plate_path"),
@@ -615,8 +725,10 @@ class IngestPanel(QtGui.QWidget):
             "scope_field": app.get_setting("review_scope_field") or None,
             "submitting_for": app.get_setting("review_submitting_for"),
             "artist": (user or {}).get("name"),
+            "core": core,
             "review": {
-                "template_text": review_job.load_template(template_path),
+                "template_nk": template_path or None,
+                "burnins": bool(app.get_setting("review_burnins")),
                 "ocio_config": app.get_setting("review_ocio_config"),
                 "read_colorspace": app.get_setting("review_read_colorspace"),
                 "write_colorspace": app.get_setting("review_write_colorspace"),
@@ -627,7 +739,6 @@ class IngestPanel(QtGui.QWidget):
         app = self._app
         import sgtk
 
-        core = os.path.dirname(os.path.dirname(os.path.abspath(sgtk.__file__)))
         home = os.path.expanduser("~")
         session = None
         try:
@@ -646,19 +757,18 @@ class IngestPanel(QtGui.QWidget):
             log_folder = sgtk.LogManager().log_folder
         except Exception:
             log_folder = os.path.join(home, ".shotgun", "logs")
+        nuke_exe = app.get_setting("review_nuke") or nuke_exe or _nuke_from_executable()
         return {
             "mode": app.get_setting("review_render_on"),
             "workers": app.get_setting("review_workers") or 4,
-            "nuke": app.get_setting("review_nuke") or nuke_exe or None,
-            "nuke_args": app.get_setting("review_nuke_args") or "-x",
+            "nuke": nuke_exe,
+            "nuke_args": app.get_setting("review_nuke_args") or "-t",
             "python": review_dispatch.find_python(app.get_setting("review_python") or ""),
-            "core": core,
             "session": session,
             "log_folder": log_folder,
             "deadlinecommand": review_dispatch.find_deadlinecommand(),
             "sg_env": app.get_setting("review_deadline_sg_env") or None,
-            "farm_python": app.get_setting("review_deadline_python") or "python3",
-            "farm_core": "" if core.startswith(home) else core,
+            "farm_nuke": app.get_setting("review_deadline_nuke") or nuke_exe,
             "nuke_version": nuke_version,
             "pool": app.get_setting("review_deadline_pool"),
             "group": app.get_setting("review_deadline_group"),
@@ -705,6 +815,7 @@ class IngestPanel(QtGui.QWidget):
                         state["jobs"][id(r.item)] = r.job
                 where, message = dispatch.run(list(state["jobs"].values()), review_job.read_job)
                 state["message"] = message
+                self._mov_log = getattr(dispatch, "last_log", None)
                 app.log_info("Fast ingest: %s" % message)
             except Exception as exc:
                 app.log_exception("Fast ingest failed")
@@ -732,9 +843,12 @@ class IngestPanel(QtGui.QWidget):
             if job_path:
                 try:
                     job = review_job.read_job(job_path)
-                    mov = job.get("state")
-                    if mov == "failed":
-                        mov += ": %s" % (job.get("error") or "see log")
+                    mov = {"done": "uploaded to ShotGrid", "queued": "queued",
+                           "starting": "starting Nuke", "rendering": "rendering",
+                           "uploading": "uploading"}.get(job.get("state"), job.get("state"))
+                    if job.get("state") == "failed":
+                        mov = "FAILED: %s (log: %s)" % (job.get("error") or "?",
+                                                         review_worker_log(job_path))
                     text = text.split(" | MOV")[0] + " | MOV " + mov
                     self._results[id(it)] = text
                 except (IOError, OSError, ValueError):

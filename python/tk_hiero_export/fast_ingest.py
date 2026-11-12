@@ -13,9 +13,10 @@
 #   plate               "Plate" PublishedFile pointing at the files in place
 #   Version             linked to the Shot, the plate and the Shot's task,
 #                       movie path set, "movie has slate" on
-#   review MOV job      a Nuke script (slate frame + plate, HD, H.264) and a
-#                       job file next to it; review_dispatch renders them in
-#                       the background and uploads each MOV to its Version
+#   review MOV job      a job file next to the MOV; review_dispatch has it
+#                       rendered in the background by render_review.py
+#                       (Netflix-style slate as frame 1, plate in HD with
+#                       burn-ins) and uploaded to the Version
 #   Cut                 one Cut per Sequence with a CutItem per Shot
 #
 # ShotGrid, tk and sgtk are passed in: no Hiero and no Qt in here.
@@ -34,7 +35,9 @@ except ImportError:  # unit tests load the files directly
 
 STATUS_FIELD = "sg_status_list"
 SHOT_FIELDS = ["code", "sg_sequence", "sg_cut_in", "sg_cut_out", "sg_head_in", "sg_tail_out",
-               STATUS_FIELD]
+               STATUS_FIELD, "sg_format_width", "sg_format_height", "sg_frame_rate"]
+# always on every entity: never filtered out
+CORE_FIELDS = ("project", "code", "id", "type", "entity", "name")
 
 
 def version_from_path(path):
@@ -91,8 +94,9 @@ class FastIngest(object):
       scope_field       Shot field shown as "scope of work" on the slate
       submitting_for    slate text
       artist            slate text (the person ingesting)
-      review            dict: template_text, ocio_config, read_colorspace,
-                        write_colorspace, fps
+      review            dict: template_nk, ocio_config, read_colorspace,
+                        write_colorspace, fps, burnins
+      core              tk-core python folder, for the MOV upload
     """
 
     def __init__(self, sg, tk, sgtk_module, project, config, user=None, logger=None):
@@ -103,6 +107,36 @@ class FastIngest(object):
         self.user = user
         self.logger = logger
         self._templates = {}
+        self._schema = {}
+
+    # -- fields the site has ------------------------------------------------------------
+    def _known(self, entity_type):
+        """Field names of ``entity_type`` on this site, or None when unknown."""
+        if entity_type not in self._schema:
+            try:
+                self._schema[entity_type] = set(self.sg.schema_field_read(entity_type))
+            except Exception as exc:
+                self._log("warning", "fast ingest: %s fields not read (%s); sending all"
+                          % (entity_type, exc))
+                self._schema[entity_type] = None
+        return self._schema[entity_type]
+
+    def _only_known(self, entity_type, data):
+        """``data`` without the fields this site lacks (one unknown field would
+        fail the whole create)."""
+        known = self._known(entity_type)
+        if known is None:
+            return data
+        dropped = [k for k in data if k not in known and k not in CORE_FIELDS]
+        if dropped:
+            self._log("info", "fast ingest: %s has no %s on this site; skipped"
+                      % (entity_type, ", ".join(sorted(dropped))))
+        return dict((k, v) for k, v in data.items() if k not in dropped)
+
+    def _known_fields(self, entity_type, fields):
+        known = self._known(entity_type)
+        return list(fields) if known is None else [
+            f for f in fields if f in known or f in CORE_FIELDS]
 
     def _log(self, level, message):
         if self.logger is not None:
@@ -160,7 +194,9 @@ class FastIngest(object):
     def _shots(self, results):
         handles = self.config.get("handles") or 0
         scope_field = self.config.get("scope_field")
-        fields = SHOT_FIELDS + ([scope_field] if scope_field else [])
+        fields = self._known_fields("Shot", SHOT_FIELDS + ([scope_field] if scope_field else []))
+        if scope_field and scope_field not in fields:
+            scope_field = None
         sequences = self._sequences(set(r.item.sequence_code for r in results))
         codes = sorted(set(r.item.shot_code for r in results))
         found = self.sg.find("Shot", [["project", "is", self.project],
@@ -185,6 +221,8 @@ class FastIngest(object):
                     data[STATUS_FIELD] = it.shot_status
                 if it.scope and scope_field:
                     data[scope_field] = it.scope
+                data.update(self._format_fields(it))
+                data = self._only_known("Shot", data)
                 shots[it.shot_code] = dict(data, id=None, _pending=True)
                 creates.append({"request_type": "create", "entity_type": "Shot",
                                 "data": data, "return_fields": fields})
@@ -204,6 +242,10 @@ class FastIngest(object):
             if it.scope and scope_field and shot.get(scope_field) != it.scope:
                 update[scope_field] = it.scope  # the sheet is the latest word
                 shot[scope_field] = it.scope
+            for key, value in self._format_fields(it).items():
+                if not shot.get(key):
+                    update[key] = value
+            update = self._only_known("Shot", update)
             if update and not shot.get("_queued"):
                 shot["_queued"] = True
                 updates.append({"request_type": "update", "entity_type": "Shot",
@@ -219,6 +261,18 @@ class FastIngest(object):
         for r in results:
             if r.shot is None or r.shot.get("_pending"):
                 r.shot = shots[r.item.shot_code]
+
+    @staticmethod
+    def _format_fields(item):
+        """Plate size and rate for the Shot (read by Nuke's project settings)."""
+        header = item.header or {}
+        out = {}
+        if header.get("width") and header.get("height"):
+            out["sg_format_width"] = int(header["width"])
+            out["sg_format_height"] = int(header["height"])
+        if header.get("fps"):
+            out["sg_frame_rate"] = float(header["fps"])
+        return out
 
     # -- folders (one call) ---------------------------------------------------------
     def _folders(self, live):
@@ -295,10 +349,7 @@ class FastIngest(object):
         if not publish:
             return r.fail("failed: plate not registered - missing, empty or no frames (see log)")
 
-        template = self.config["mov_template"]
-        fields = context.as_template_fields(template)
-        fields["version"] = number
-        mov = template.apply_fields(fields)
+        mov = self._mov_path(context, shot, it, number)
         code = os.path.splitext(os.path.basename(mov))[0]
         first, last = it.sequence.first, it.sequence.last
 
@@ -323,7 +374,7 @@ class FastIngest(object):
                 data["sg_task"] = {"type": "Task", "id": task["id"]}
             if self.user:
                 data["user"] = self.user
-            version = self.sg.create("Version", data)
+            version = self.sg.create("Version", self._only_known("Version", data))
             try:
                 self.sg.update("PublishedFile", publish["id"],
                                {"version": {"type": "Version", "id": version["id"]}})
@@ -342,28 +393,51 @@ class FastIngest(object):
         scope_field = self.config.get("scope_field")
         sequence = shot.get("sg_sequence") or {}
         job = review_job.make_job(
+            extra=it.slate,
             version_id=version["id"], shot_id=shot["id"], shot=it.shot_code,
             version_code=code, plate=pattern, first=first, last=last,
             cut_in=r.cut[0] if r.cut[0] is not None else first,
             cut_out=r.cut[1] if r.cut[1] is not None else last,
-            mov=mov, nk=os.path.splitext(mov)[0] + ".nk",
+            mov=mov,
             project=self.project_name, sequence=sequence.get("name") or it.sequence_code,
             scope=it.scope or (shot.get(scope_field) if scope_field else None),
-            submitting_for=it.slate.get("SUBMITTING_FOR") or self.config.get("submitting_for"),
+            submitting_for=self.config.get("submitting_for"),
             artist=self.config.get("artist"),
             handles=(self.config.get("handles") or 0) if it.handles is None else it.handles,
-            slate=dict(it.slate),
             width=header.get("width"), height=header.get("height"),
             fps=review.get("fps") or header.get("fps") or 24,
             ocio_config=review.get("ocio_config"),
             read_colorspace=review.get("read_colorspace"),
             write_colorspace=review.get("write_colorspace"),
             status=it.shot_status,
+            template_nk=review.get("template_nk") or None,
+            burnins=review.get("burnins", True),
+            core=self.config.get("core"),
         )
-        r.job = review_job.write_job(job, review.get("template_text") or review_job.DEFAULT_TEMPLATE)
+        r.job = review_job.write_job(job)
         r.ok, r.message = True, "%s Shot, plate p%03d in place, Version %s" % (
             made, number, code)
         return r
+
+    def _mov_path(self, context, shot, item, number):
+        """The review MOV path: the MOV template, or - when the template cannot
+        be filled (a project code missing...) - the same layout under the
+        project's Plates folder."""
+        template = self.config.get("mov_template")
+        if template is not None:
+            try:
+                fields = context.as_template_fields(template)
+                fields["version"] = number
+                return template.apply_fields(fields)
+            except Exception as exc:
+                self._log("warning", "fast ingest: MOV template not usable for %s (%s); "
+                          "using the default layout" % (item.shot_code, exc))
+        root = getattr(self.tk, "project_path", None) or os.path.dirname(
+            os.path.dirname(item.sequence.pattern))
+        sequence = (shot.get("sg_sequence") or {}).get("name") or item.sequence_code
+        return os.path.join(root, "Projects", "Plates", sequence, item.shot_code,
+                            "p%03d" % number, "ref",
+                            "%s_reference_p%03d.mov" % (item.shot_code, number))
 
     # -- Cuts (best effort) -----------------------------------------------------------------
     def _cuts(self, done):
@@ -380,7 +454,7 @@ class FastIngest(object):
                     "entity": {"type": "Sequence", "id": seq_id}}
                 if self.config.get("cut_type"):
                     cut_data["sg_cut_type"] = self.config["cut_type"]
-                cut = self.sg.create("Cut", cut_data)
+                cut = self.sg.create("Cut", self._only_known("Cut", cut_data))
                 requests, edit_in = [], 1
                 for order, r in enumerate(rows, 1):
                     cut_in, cut_out = r.cut
@@ -393,7 +467,7 @@ class FastIngest(object):
                     if r.version:
                         data["version"] = {"type": "Version", "id": r.version["id"]}
                     requests.append({"request_type": "create", "entity_type": "CutItem",
-                                     "data": data})
+                                     "data": self._only_known("CutItem", data)})
                     edit_in += length
                 self.sg.batch(requests)
             except Exception as exc:

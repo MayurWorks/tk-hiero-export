@@ -105,15 +105,15 @@ def test_folder_with_several_plates_picks_the_shot(mods, tmp_path):
     assert "2 EXR sequences" in problems[0]
 
 
-def test_slate_gets_sheet_columns_but_not_structural_tokens(mods):
-    job = mods.job.make_job(version_id=1, shot_id=2, shot="S", version_code="S_p001",
-                            plate="/p/S.%04d.exr", first=1001, last=1010, cut_in=1001,
-                            cut_out=1010, mov="/m/S.mov", nk="/m/S.nk",
-                            submitting_for="Plate ingest",
-                            slate={"VENDOR": "OpenSlate", "MOV": "/evil.mov",
-                                   "SUBMITTING_FOR": "WIP", "EPISODE": "106"})
-    text = mods.job.fill(mods.job.DEFAULT_TEMPLATE, mods.job.slate_values(job))
-    assert "VENDOR          OpenSlate" in text and "EPISODE         106" in text
-    assert 'file "/m/S.mov"' in text and "/evil.mov" not in text
-    assert "SUBMITTING FOR  WIP" in text and "__" not in text
-    assert "disable {{frame>=1001}}" in text
+def test_slate_gets_sheet_columns_but_facts_come_from_the_files(mods):
+    job = mods.job.make_job(
+        extra={"VENDOR": "OpenSlate", "FRAMES": "1-2", "SUBMITTING_FOR": "WIP",
+               "EPISODE": "106", "NOTES": ""},
+        version_id=1, shot_id=2, shot="S", version_code="S_p001", plate="/p/S.%04d.exr",
+        first=1001, last=1010, cut_in=1001, cut_out=1010, mov="/m/S.mov",
+        submitting_for="Plate ingest", project="storm", width=4096, height=2160, fps=24)
+    slate = job["slate"]
+    assert slate["VENDOR"] == "OpenSlate" and slate["EPISODE"] == "106"
+    assert slate["SUBMITTING_FOR"] == "WIP" and slate["SHOW"] == "storm"
+    assert slate["FRAMES"] == "1001 - 1010" and slate["RESOLUTION"] == "4096x2160"
+    assert "NOTES" not in slate and job["slate_frame"] == 1000

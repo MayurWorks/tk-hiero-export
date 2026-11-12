@@ -1,39 +1,66 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # MIT License
 #
 # Copyright (c) 2026 SlateX
-#
-# Renders review MOV jobs (review_job.py) and uploads each MOV to its Version.
-# A plain script, run outside Hiero so the artist keeps working:
-#
-#   python review_worker.py --nuke /apps/.../Nuke15.2 --workers 4 \
-#       --core /path/to/tk-core/python  JOB.job.json [JOB.job.json ...]
-#
-#   --render-only / --upload-only   one half (the Deadline mode: the farm's
-#                                   Nuke job renders, a dependent job uploads)
-#
-# ShotGrid login, in this order:
-#   SX_SG_USER (environment)  a tk-core serialized user - the artist's own
-#                             session, handed over by the panel; never on disk
-#   --sg-env FILE             SHOTGRID_URL / SCRIPT_NAME / SHOTGRID_API_KEY
-#                             [/ SHOTGRID_HTTP_PROXY] lines (a script key, for
-#                             farm machines)
-#
-# Each job file's "state" follows queued -> rendering -> uploading -> done, or
-# "failed" with "error"; the ingest panel shows it.
+"""
+Background review-MOV worker: renders several review MOV jobs at once, each
+in its own Nuke terminal process (render_review.py), which also uploads the
+MOV to its Version.
+
+    python3 review_worker.py --nuke /apps/.../Nuke15.2 --workers 4 JOB.job.json ...
+
+Plain Python 3 standard library: it runs with the system python3, never
+with Hiero's Python. Each job's Nuke output goes to <job>.render.log next to
+the job; a render refused for want of a render licence is retried once with
+an interactive licence (-i).
+"""
 
 import argparse
 import json
 import os
-import shlex
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+RENDER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "render_review.py")
 _LOCK = threading.Lock()
-SHARE_TRIES, SHARE_WAIT_S = 12, 5
+TERMINAL = ("done", "failed", "rendered")
+
+# Variables a Hiero / Toolkit session sets that must not leak into a child:
+# Hiero's Python home and library path break any other Python (and can break
+# Nuke's own start-up), and Toolkit's variables would start an engine inside
+# the render.
+DROP_PREFIXES = ("PYTHON", "TANK_", "SGTK_", "TK_", "QT_", "HIERO_")
+DROP_NAMES = ("LD_LIBRARY_PATH", "LD_PRELOAD", "SHOTGUN_ENTITY_TYPE", "SHOTGUN_ENTITY_ID",
+              "SHOTGUN_PIPELINE_CONFIGURATION_ID", "SHOTGUN_SITE")
+
+
+def clean_env(environ=None, keep=("SX_SG_USER", "SX_SG_ENV_FILE")):
+    env = dict(os.environ if environ is None else environ)
+    for name in list(env):
+        if name in keep:
+            continue
+        if name in DROP_NAMES or name.startswith(DROP_PREFIXES):
+            del env[name]
+    if env.get("NUKE_PATH"):  # studio plug-in paths stay, Toolkit's start-up goes
+        parts = [p for p in env["NUKE_PATH"].split(os.pathsep)
+                 if p and "tk-nuke" not in p and "tk_nuke" not in p]
+        if parts:
+            env["NUKE_PATH"] = os.pathsep.join(parts)
+        else:
+            del env["NUKE_PATH"]
+    return env
+
+
+def nuke_flags(text):
+    """Nuke flags for a terminal-mode render: always -t, never -x (which
+    would make Nuke treat the Python script as a .nk to execute)."""
+    flags = [f for f in (text or "").split() if f != "-x"]
+    if "-t" not in flags:
+        flags.insert(0, "-t")
+    return flags
 
 
 def log(message):
@@ -56,143 +83,71 @@ def save_job(path, job, **changes):
     os.replace(tmp, path)
 
 
-# -- ShotGrid ------------------------------------------------------------------------
-def read_env_file(path):
-    values = {}
-    with open(path) as handle:
-        for line in handle:
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                key, value = line.split("=", 1)
-                values[key.strip()] = value.strip().strip('"').strip("'")
-    return values
+def render_log(path):
+    return os.path.splitext(path)[0] + ".render.log"
 
 
-def connect(core=None, env_file=None, environ=None):
-    """A ShotGrid connection, from SX_SG_USER or a script-key env file."""
-    environ = os.environ if environ is None else environ
-    if core and core not in sys.path:
-        sys.path.insert(0, core)
-    if environ.get("SX_SG_USER"):
-        import sgtk
-
-        user = sgtk.authentication.deserialize_user(environ["SX_SG_USER"])
-        return user.create_sg_connection()
-    if env_file:
-        values = read_env_file(env_file)
-        try:
-            import shotgun_api3
-        except ImportError:
-            from tank_vendor import shotgun_api3
-        return shotgun_api3.Shotgun(
-            values["SHOTGRID_URL"], script_name=values["SCRIPT_NAME"],
-            api_key=values["SHOTGRID_API_KEY"],
-            http_proxy=values.get("SHOTGRID_HTTP_PROXY") or None)
-    raise RuntimeError("no ShotGrid login: set SX_SG_USER or pass --sg-env")
+def licence_refused(text):
+    text = (text or "").lower()
+    return "licen" in text and any(w in text for w in (
+        "no licen", "not available", "unable to", "failed", "checkout", "denied", "expired"))
 
 
-# -- one job -------------------------------------------------------------------------
-def render(job, nuke_cmd, runner=subprocess.run):
-    """Render the job's Nuke script. Returns (ok, detail)."""
-    first, last = job["slate_frame"], job["last"]
-    folder = os.path.dirname(job["mov"])
-    if folder and not os.path.isdir(folder):
-        os.makedirs(folder)
-    if os.path.exists(job["mov"]):
-        os.remove(job["mov"])  # a stale/partial MOV must not be uploaded
-    cmd = list(nuke_cmd) + ["-F", "%d-%d" % (first, last), job["nk"]]
-    started = time.time()
-    proc = runner(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                  universal_newlines=True)
-    tail = "\n".join((proc.stdout or "").strip().splitlines()[-15:])
-    if proc.returncode != 0:
-        return False, "Nuke exited %s: %s" % (proc.returncode, tail)
-    if not os.path.isfile(job["mov"]) or os.path.getsize(job["mov"]) == 0:
-        return False, "Nuke finished but wrote no MOV: %s" % tail
-    return True, "rendered in %.0fs" % (time.time() - started)
-
-
-def share_thumbnail(sg, job, sleep=time.sleep):
-    """Give the Shot the Version's thumbnail when it has none. ShotGrid makes
-    the Version thumbnail from the uploaded MOV a little later, so wait."""
-    shot = sg.find_one("Shot", [["id", "is", job["shot_id"]]], ["image"])
-    if not shot or shot.get("image"):
-        return
-    for _ in range(SHARE_TRIES):
-        version = sg.find_one("Version", [["id", "is", job["version_id"]]], ["image"])
-        if version and version.get("image") and "no_preview" not in version["image"]:
-            sg.share_thumbnail([{"type": "Shot", "id": job["shot_id"]}],
-                               source_entity={"type": "Version", "id": job["version_id"]})
-            return
-        sleep(SHARE_WAIT_S)
-
-
-def upload(sg, job):
-    sg.upload("Version", job["version_id"], job["mov"], "sg_uploaded_movie")
-    sg.update("Version", job["version_id"], {"sg_path_to_movie": job["mov"],
-                                             "sg_movie_has_slate": True})
-    try:
-        share_thumbnail(sg, job)
-    except Exception as exc:  # cosmetic: never fail the job for it
-        log("%s: Shot thumbnail not set: %s" % (job["shot"], exc))
-
-
-def run_job(path, nuke_cmd, sg_factory, render_only=False, upload_only=False,
-            runner=subprocess.run):
+def run_one(path, nuke, flags, extra, runner=subprocess.run, environ=None):
+    """Render + upload one job in a Nuke terminal process. True when done."""
     job = read_job(path)
-    try:
-        if not upload_only:
-            save_job(path, job, state="rendering", error=None)
-            log("%s: rendering %s" % (job["shot"], job["mov"]))
-            ok, detail = render(job, nuke_cmd, runner=runner)
-            if not ok:
-                save_job(path, job, state="failed", error=detail)
-                log("%s: FAILED %s" % (job["shot"], detail))
-                return False
-            log("%s: %s" % (job["shot"], detail))
-            if render_only:
-                save_job(path, job, state="rendered")
-                return True
-        save_job(path, job, state="uploading")
-        upload(sg_factory(), job)
-        save_job(path, job, state="done", error=None)
-        log("%s: uploaded to Version %s" % (job["shot"], job["version_id"]))
-        return True
-    except Exception as exc:
-        save_job(path, job, state="failed", error=str(exc))
-        log("%s: FAILED %s" % (job.get("shot"), exc))
-        return False
+    save_job(path, job, state="starting", error=None)
+    out_path = render_log(path)
+    attempts = [list(flags)]
+    if "-i" not in flags:
+        attempts.append(list(flags) + ["-i"])
+    output = ""
+    for attempt, nuke_flags in enumerate(attempts):
+        cmd = [nuke] + nuke_flags + [RENDER_SCRIPT, path] + list(extra)
+        log("%s: %s" % (job.get("shot"), " ".join(cmd)))
+        try:
+            proc = runner(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          universal_newlines=True, env=clean_env(environ))
+            output = proc.stdout or ""
+            code = proc.returncode
+        except OSError as exc:
+            output, code = "cannot start Nuke (%s): %s" % (nuke, exc), -1
+        with open(out_path, "a") as handle:
+            handle.write("$ %s\n%s\n" % (" ".join(cmd), output))
+        state = read_job(path).get("state")
+        if state in ("done", "rendered"):
+            log("%s: %s" % (job.get("shot"), state))
+            return True
+        if attempt + 1 < len(attempts) and licence_refused(output):
+            log("%s: render licence refused, retrying with an interactive licence" % job.get("shot"))
+            continue
+        break
+    job = read_job(path)
+    if job.get("state") != "failed" or not job.get("error"):
+        tail = [line for line in output.strip().splitlines() if line.strip()][-3:]
+        save_job(path, job, state="failed",
+                 error="Nuke exited %s: %s" % (code, " | ".join(tail)[:300] or "no output"))
+    log("%s: FAILED (%s), see %s" % (job.get("shot"), read_job(path).get("error"), out_path))
+    return False
 
 
-def main(argv=None, runner=subprocess.run, sg_factory=None):
+def main(argv=None, runner=subprocess.run, environ=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jobs", nargs="+")
-    parser.add_argument("--nuke", default="Nuke")
-    parser.add_argument("--nuke-args", default="-x")
+    parser.add_argument("--nuke", required=True)
+    parser.add_argument("--nuke-args", default="-t")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--core")
     parser.add_argument("--sg-env")
-    parser.add_argument("--render-only", action="store_true")
-    parser.add_argument("--upload-only", action="store_true")
     args = parser.parse_args(argv)
 
-    nuke_cmd = [args.nuke] + shlex.split(args.nuke_args)
-    local = threading.local()
-
-    def factory():
-        # shotgun_api3 connections are not shared between threads
-        if sg_factory is not None:
-            return sg_factory()
-        if not hasattr(local, "sg"):
-            local.sg = connect(args.core, args.sg_env)
-        return local.sg
-
-    log("review worker: %d job(s), %d at a time" % (len(args.jobs), args.workers))
+    flags = nuke_flags(args.nuke_args)
+    extra = ["--sg-env", args.sg_env] if args.sg_env else []
+    log("review worker: %d job(s), %d at a time, %s" % (len(args.jobs), args.workers, args.nuke))
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        done = list(pool.map(lambda p: run_job(
-            p, nuke_cmd, factory, args.render_only, args.upload_only, runner), args.jobs))
-    failed = done.count(False)
-    log("review worker: %d done, %d failed" % (len(done) - failed, failed))
+        results = list(pool.map(
+            lambda p: run_one(p, args.nuke, flags, extra, runner, environ), args.jobs))
+    failed = results.count(False)
+    log("review worker: %d done, %d failed" % (len(results) - failed, failed))
     return 1 if failed else 0
 
 

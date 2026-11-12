@@ -22,6 +22,7 @@ def mods(monkeypatch):
         job=importlib.import_module("tkhe_fast.review_job"),
         worker=importlib.import_module("tkhe_fast.review_worker"),
         dispatch=importlib.import_module("tkhe_fast.review_dispatch"),
+        render=importlib.import_module("tkhe_fast.render_review"),
     )
     for n in [n for n in sys.modules if n.startswith("tkhe_fast")]:
         del sys.modules[n]
@@ -36,6 +37,12 @@ class FakeSG(object):
                    "Cut": [], "CutItem": []}
         self.calls = []
         self._next = 1000
+        self.schema = {}
+
+    def schema_field_read(self, entity_type):
+        if entity_type not in self.schema:
+            raise RuntimeError("schema not faked")
+        return dict((f, {}) for f in self.schema[entity_type])
 
     def _match(self, row, flt):
         field, op, value = flt
@@ -191,36 +198,69 @@ def test_new_shots_are_made_in_batches_with_folders_in_one_call(mods, tmp_path, 
     assert [(c["edit_in"], c["edit_out"]) for c in items_ep6] == [(1, 69), (70, 138)]
 
 
-def test_job_has_slate_frame_and_slate_values(mods, tmp_path, run):
-    results, sg, tk = run([_item(mods, tmp_path, "STRM_E6_1450")], handles=8)
+def test_job_carries_the_slate_and_render_settings(mods, tmp_path, run):
+    item = _item(mods, tmp_path, "STRM_E6_1450")
+    item.slate = {"EPISODE": "106", "VENDOR": "OpenSlate", "SUBMITTING_FOR": "WIP",
+                  "FRAMES": "bogus"}
+    results, sg, tk = run([item], handles=8, core="/core/python")
     job = mods.job.read_job(results[0].job)
-    assert job["slate_frame"] == 1000 and job["state"] == "queued"
-    assert job["shot"] == "STRM_E6_1450" and job["sequence"] == "EP_6"
-    nk = open(job["nk"]).read()
-    assert 'file "%s"' % job["mov"] in nk
-    assert "first_frame 1000" in nk and "disable {{frame>=1001}}" in nk
-    assert "SUBMITTING FOR  Plate ingest" in nk and "__" not in nk.replace("__init__", "")
+    assert job["state"] == "queued" and job["slate_frame"] == 1000
+    assert job["core"] == "/core/python" and job["burnins"] is True
+    assert job["thumbnail"].endswith("_reference_p001_thumb.jpg")
+    slate = job["slate"]
+    assert slate["SHOW"] == "storm" and slate["EPISODE"] == "106" and slate["VENDOR"] == "OpenSlate"
+    assert slate["SUBMITTING_FOR"] == "WIP"            # the sheet wins over the default
+    assert slate["FRAMES"] == "1001 - 1085"            # facts come from the files
+    assert slate["CUT"] == "1009 - 1077" and slate["HANDLES"] == "8"
+    assert slate["RESOLUTION"] == "4096x2160" and slate["ARTIST"] == "Open Slate"
 
 
 def test_existing_shot_keeps_its_cut_and_rerun_reuses_the_version(mods, tmp_path, run):
     sg = FakeSG()
     sg.db["Shot"].append({"type": "Shot", "id": 5, "code": "STRM_E6_1450", "sg_cut_in": 1010,
-                          "sg_cut_out": 1050, "description": "Remove rig [wire] & {paint}",
+                          "sg_cut_out": 1050, "description": "Remove rig",
                           "sg_sequence": {"type": "Sequence", "id": 1, "name": "EP_6"}})
     item = _item(mods, tmp_path, "STRM_E6_1450")
     results, sg, tk = run([item], sg=sg)
     assert results[0].ok and not results[0].created
     assert sg.db["Shot"][0]["sg_cut_in"] == 1010
+    assert sg.db["Shot"][0]["sg_format_width"] == 4096   # filled because it was empty
     job = mods.job.read_job(results[0].job)
     assert (job["cut_in"], job["cut_out"]) == (1010, 1050)
-    nk = open(job["nk"]).read()
-    assert "Remove rig \\[wire\\] & \\{paint\\}" in nk  # escaped for TCL
+    assert job["slate"]["SCOPE"] == "Remove rig"
 
     again, sg, tk = run([item], sg=sg)
     assert len(sg.db["Version"]) == 1 and len(sg.db["PublishedFile"]) == 1
     sg.db["Version"][0]["sg_uploaded_movie"] = {"name": "x.mov"}
     third, sg, tk = run([item], sg=sg)
     assert third[0].job is None and "has its MOV" in third[0].message
+
+
+def test_fields_the_site_lacks_are_left_out(mods, tmp_path, run):
+    sg = FakeSG()
+    sg.schema = {"Shot": ["code", "sg_sequence", "sg_cut_in", "sg_cut_out", "sg_status_list"],
+                 "Version": ["code", "entity", "sg_path_to_movie", "sg_first_frame"]}
+    results, sg, tk = run([_item(mods, tmp_path, "STRM_E6_1450")], sg=sg, handles=4)
+    assert results[0].ok, results[0].message
+    shot, version = sg.db["Shot"][0], sg.db["Version"][0]
+    assert "sg_head_in" not in shot and "sg_format_width" not in shot and shot["sg_cut_in"] == 1005
+    assert "sg_movie_has_slate" not in version and version["sg_path_to_movie"].endswith(".mov")
+
+
+def test_mov_path_falls_back_when_the_template_cannot_be_filled(mods, tmp_path, run):
+    class Broken(object):
+        def apply_fields(self, fields):
+            raise KeyError("Projectcode")
+
+    tk = FakeTK(FakeSG())
+    tk.project_path = str(tmp_path / "proj")
+    results, sg, tk = run([_item(mods, tmp_path, "STRM_E6_1450")], sg=tk.sg, tk=tk,
+                          mov_template=Broken())
+    assert results[0].ok
+    job = mods.job.read_job(results[0].job)
+    assert job["mov"] == os.path.join(str(tmp_path / "proj"), "Projects", "Plates", "EP_6",
+                                      "STRM_E6_1450", "p001", "ref",
+                                      "STRM_E6_1450_reference_p001.mov")
 
 
 def test_one_bad_shot_folder_does_not_stop_the_rest(mods, tmp_path, run):
@@ -239,11 +279,7 @@ def test_incomplete_plate_fails_only_that_row(mods, tmp_path, run):
     assert results[1].ok and len(sg.db["Version"]) == 1
 
 
-# -- review_job -------------------------------------------------------------------------
-def test_template_tokens_and_hash_patterns(mods):
-    assert mods.job.nuke_pattern("/a/b.####.exr") == "/a/b.%04d.exr"
-    assert mods.job.fill("__SHOT__ __UNKNOWN__ __FIRST__", {"SHOT": 'a"b', "FIRST": 1001}) == \
-        'a\\"b  1001'
+def test_make_job_needs_the_essentials(mods):
     with pytest.raises(ValueError):
         mods.job.make_job(shot="x")
 
@@ -257,65 +293,64 @@ class Proc(object):
 def _job_file(mods, tmp_path):
     job = mods.job.make_job(version_id=11, shot_id=5, shot="S", version_code="S_ref_p001",
                             plate="/p/S.%04d.exr", first=1001, last=1003, cut_in=1001,
-                            cut_out=1003, mov=str(tmp_path / "ref" / "S.mov"),
-                            nk=str(tmp_path / "ref" / "S.nk"))
-    return mods.job.write_job(job, "Write {\n file \"__MOV__\"\n}\n"), job
+                            cut_out=1003, mov=str(tmp_path / "ref" / "S.mov"))
+    return mods.job.write_job(job), job
 
 
-class UploadSG(object):
-    def __init__(self):
-        self.uploads, self.updates, self.shared = [], [], []
+def test_worker_runs_nuke_in_terminal_mode_with_a_clean_environment(mods, tmp_path):
+    path, job = _job_file(mods, tmp_path)
+    seen = []
 
-    def upload(self, et, eid, path, field):
-        self.uploads.append((et, eid, field))
+    def runner(cmd, **kw):
+        seen.append((cmd, kw["env"]))
+        mods.worker.save_job(path, mods.worker.read_job(path), state="done")
+        return Proc(0, "[sx-review] uploaded")
 
-    def update(self, et, eid, data):
-        self.updates.append((et, eid, data))
+    env = {"PYTHONHOME": "/apps/Nuke15.2v1/lib/python3.10", "PYTHONPATH": "/x",
+           "LD_LIBRARY_PATH": "/apps/Nuke15.2v1", "TANK_CONTEXT": "ctx",
+           "HIERO_PLUGIN_PATH": "/apps/tk-nuke", "NUKE_PATH": "/studio/gizmos:/apps/tk-nuke/classic_startup",
+           "SX_SG_USER": "SERIAL", "foundry_LICENSE": "4101@lic", "HOME": "/home/a"}
+    code = mods.worker.main(["--nuke", "/apps/Nuke15.2", "--nuke-args=-x", path],
+                            runner=runner, environ=env)
+    cmd, child_env = seen[0]
+    assert code == 0
+    assert cmd == ["/apps/Nuke15.2", "-t", mods.worker.RENDER_SCRIPT, path]
+    assert child_env == {"NUKE_PATH": "/studio/gizmos", "SX_SG_USER": "SERIAL",
+                         "foundry_LICENSE": "4101@lic", "HOME": "/home/a"}
+    assert os.path.isfile(mods.worker.render_log(path))
 
-    def find_one(self, et, filters, fields):
-        if et == "Shot":
-            return {"id": 5, "image": None}
-        return {"id": 11, "image": "https://x/thumb.jpg"}
 
-    def share_thumbnail(self, entities, source_entity=None):
-        self.shared.append((entities, source_entity))
-
-
-def test_worker_renders_with_slate_range_then_uploads(mods, tmp_path):
+def test_worker_retries_with_an_interactive_licence(mods, tmp_path):
     path, job = _job_file(mods, tmp_path)
     seen = []
 
     def runner(cmd, **kw):
         seen.append(cmd)
-        open(job["mov"], "wb").write(b"mov")
-        return Proc(0, "Writing S.mov")
+        if "-i" not in cmd:
+            return Proc(1, "Foundry: no license available for nuke_r")
+        mods.worker.save_job(path, mods.worker.read_job(path), state="done")
+        return Proc(0, "ok")
 
-    sg = UploadSG()
-    code = mods.worker.main(["--nuke", "/apps/Nuke15.2", "--workers", "2", path],
-                            runner=runner, sg_factory=lambda: sg)
-    assert code == 0
-    assert seen[0] == ["/apps/Nuke15.2", "-x", "-F", "1000-1003", job["nk"]]
-    assert sg.uploads == [("Version", 11, "sg_uploaded_movie")]
-    assert sg.shared and mods.job.read_job(path)["state"] == "done"
+    assert mods.worker.main(["--nuke", "nuke", path], runner=runner, environ={}) == 0
+    assert seen[1] == ["nuke", "-t", "-i", mods.worker.RENDER_SCRIPT, path]
 
 
-def test_worker_marks_failed_render_and_skips_upload(mods, tmp_path):
+def test_worker_marks_a_crash_as_failed_with_the_output(mods, tmp_path):
     path, job = _job_file(mods, tmp_path)
-    sg = UploadSG()
-    code = mods.worker.main(["--nuke", "nuke", path],
-                            runner=lambda cmd, **kw: Proc(1, "License not available"),
-                            sg_factory=lambda: sg)
+    code = mods.worker.main(["--nuke", "nuke", path], environ={},
+                            runner=lambda cmd, **kw: Proc(139, "Segmentation fault"))
     state = mods.job.read_job(path)
-    assert code == 1 and state["state"] == "failed" and "License" in state["error"]
-    assert sg.uploads == []
+    assert code == 1 and state["state"] == "failed" and "Segmentation fault" in state["error"]
 
 
-def test_worker_env_file_login(mods, tmp_path):
-    env = tmp_path / "sg.env"
-    env.write_text("SHOTGRID_URL=https://x\nSCRIPT_NAME=review\nSHOTGRID_API_KEY='k'\n")
-    assert mods.worker.read_env_file(str(env))["SHOTGRID_API_KEY"] == "k"
-    with pytest.raises(RuntimeError):
-        mods.worker.connect(environ={})
+def test_worker_reports_a_missing_nuke(mods, tmp_path):
+    path, job = _job_file(mods, tmp_path)
+
+    def runner(cmd, **kw):
+        raise OSError("No such file or directory")
+
+    assert mods.worker.main(["--nuke", "/nope/Nuke", path], runner=runner, environ={}) == 1
+    assert "cannot start Nuke" in mods.job.read_job(path)["error"]
 
 
 # -- review_dispatch ------------------------------------------------------------------------
@@ -328,51 +363,70 @@ def test_choose_where_movs_render(mods):
     assert choose("local", "/bin/deadlinecommand", "/sec/sg.env")[0] == "local"
 
 
-def test_local_dispatch_starts_one_detached_worker(mods, tmp_path):
+def test_local_dispatch_starts_one_detached_worker_with_system_python(mods, tmp_path, monkeypatch):
     started = []
 
     def popen(cmd, **kw):
         started.append((cmd, kw))
         return object()
 
+    monkeypatch.setenv("PYTHONHOME", "/apps/Nuke15.2v1/python")
     d = mods.dispatch.Dispatch({"mode": "local", "workers": 3, "nuke": "/apps/Nuke15.2",
-                                "python": "/opt/Shotgun/Python3/bin/python", "core": "/core",
-                                "session": "SERIAL", "log_folder": str(tmp_path)}, popen=popen)
+                                "python": "/usr/bin/python3", "session": "SERIAL",
+                                "log_folder": str(tmp_path)}, popen=popen)
     where, message = d.run(["/a.job.json", "/b.job.json"], read_job=None)
     cmd, kw = started[0]
-    assert where == "local" and "2 MOV(s) rendering here, 3 at a time" in message
-    assert cmd[:2] == ["/opt/Shotgun/Python3/bin/python", mods.dispatch.WORKER]
-    assert cmd[-2:] == ["/a.job.json", "/b.job.json"] and "--core" in cmd
-    assert kw["env"]["SX_SG_USER"] == "SERIAL" and kw["start_new_session"]
+    assert where == "local" and "2 MOV(s) rendering on this workstation, 3 at a time" in message
+    assert cmd[:2] == ["/usr/bin/python3", mods.dispatch.WORKER]
+    assert cmd[-2:] == ["/a.job.json", "/b.job.json"] and "--nuke-args=-t" in cmd
+    assert kw["env"]["SX_SG_USER"] == "SERIAL" and "PYTHONHOME" not in kw["env"]
+    assert kw["start_new_session"]
 
 
-def test_deadline_submits_render_then_dependent_upload(mods, tmp_path):
+def test_no_nuke_no_start(mods):
+    d = mods.dispatch.Dispatch({"mode": "local"})
+    assert d.run(["/a.job.json"], read_job=None) == (None, "MOVs NOT started: no Nuke executable (set review_nuke)")
+
+
+def test_find_python_prefers_the_system_one(mods):
+    assert mods.dispatch.find_python(exists=lambda p: p == "/usr/bin/python3") == "/usr/bin/python3"
+    assert mods.dispatch.find_python("/opt/py") == "/opt/py"
+
+
+def test_deadline_submits_one_nuke_terminal_job(mods, tmp_path):
     path, job = _job_file(mods, tmp_path)
     calls = []
 
     def runner(cmd, **kw):
         calls.append(cmd)
-        return Proc(0, "Result=Success\nJobID=job%d\n" % len(calls))
+        return Proc(0, "Result=Success\nJobID=abc123\n")
 
     d = mods.dispatch.Dispatch({"mode": "auto", "deadlinecommand": "/dl", "sg_env": "/sec/sg.env",
-                                "farm_python": "python3", "nuke_version": "15.2",
-                                "project": "storm"}, runner=runner)
+                                "nuke": "/apps/Nuke15.2", "project": "storm"}, runner=runner)
     where, message = d.run([path], read_job=mods.job.read_job)
     assert where == "deadline" and "1 MOV job(s) on Deadline" in message
-    render_info = open(calls[0][1]).read()
-    assert "Plugin=Nuke" in render_info and "Frames=1000-1003" in render_info
-    assert "WriteNode=ReviewWrite" in open(calls[0][2]).read()
-    upload_info = open(calls[1][1]).read()
-    assert "JobDependencies=job1" in upload_info and "Plugin=CommandLine" in upload_info
-    assert "--upload-only" in open(calls[1][2]).read()
+    job_info, plugin_info = open(calls[0][1]).read(), open(calls[0][2]).read()
+    assert "Plugin=CommandLine" in job_info
+    assert "Executable=/apps/Nuke15.2" in plugin_info
+    assert "-t " in plugin_info and "--sg-env /sec/sg.env" in plugin_info
 
 
-def test_worker_script_runs_standalone(tmp_path):
-    out = subprocess.run([sys.executable, os.path.join(PKG, "review_worker.py"), "--help"],
+def test_dispatched_command_parses_in_the_worker(mods, tmp_path):
+    """The exact command the panel starts must be accepted by the worker."""
+    cmd = mods.dispatch.local_command("/usr/bin/python3", "/apps/Nuke15.2", "-t -i", 2,
+                                      ["/a.job.json"])
+    parsed = []
+    real = mods.worker.run_one
+    mods.worker.run_one = lambda p, nuke, flags, extra, runner, environ: parsed.append(
+        (p, nuke, flags)) or True
+    try:
+        assert mods.worker.main(cmd[2:]) == 0
+    finally:
+        mods.worker.run_one = real
+    assert parsed == [("/a.job.json", "/apps/Nuke15.2", ["-t", "-i"])]
+
+
+def test_worker_runs_as_a_script_with_the_system_python(tmp_path):
+    out = subprocess.run([sys.executable, "-I", os.path.join(PKG, "review_worker.py"), "--help"],
                          stdout=subprocess.PIPE, universal_newlines=True)
-    assert out.returncode == 0 and "--upload-only" in out.stdout
-
-
-def test_shipped_template_file_matches_the_built_in_one(mods):
-    path = os.path.join(PKG, "..", "..", "resources", "review_template_default.nk")
-    assert open(path).read() == mods.job.DEFAULT_TEMPLATE
+    assert out.returncode == 0 and "--nuke" in out.stdout

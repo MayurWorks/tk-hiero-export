@@ -63,17 +63,20 @@ configuration:
 
     review_template_nk:
         type: str
-        description: "Nuke script the review MOVs are made from (slate + plate), with
-                     __TOKEN__ placeholders: __PLATE__ __MOV__ __FIRST__ __LAST__
-                     __SLATE_FRAME__ __FPS__ __SHOT__ __SEQUENCE__ __PROJECT__
-                     __VERSION__ __SCOPE__ __SUBMITTING_FOR__ __FRAMES__ __HANDLES__
-                     __RESOLUTION__ __DATE__ __ARTIST__ __READ_COLORSPACE__
-                     __WRITE_COLORSPACE__ __OCIO_CONFIG__ (see review_job.py), plus
-                     one per shot-sheet column (Vendor -> __VENDOR__, Episode ->
-                     __EPISODE__, Lens Info -> __LENS_INFO__). A token with no value
-                     is left empty. Its Write node must be named ReviewWrite. Empty =
-                     the built-in one."
+        description: "Optional studio slate: a Nuke script with __TOKEN__ placeholders
+                     (__SHOW__ __EPISODE__ __SHOT__ __VERSION__ __SCOPE__
+                     __SUBMITTING_FOR__ __FRAMES__ __VENDOR__ ... - every shot-sheet
+                     column is a token - plus __PLATE__ __MOV__ __FIRST__ __LAST__
+                     __SLATE_FRAME__ __MID_FRAME__ __FPS__). Its Write node must be named
+                     ReviewWrite and write __MOV__ from __SLATE_FRAME__ to __LAST__.
+                     Empty = the built-in Netflix-style slate (recommended)."
         default_value: ""
+
+    review_burnins:
+        type: bool
+        description: Burn shot, version, submitting-for, show, date and frame number
+                     into the plate frames of the review MOV.
+        default_value: true
 
     review_ocio_config:
         type: str
@@ -108,27 +111,29 @@ configuration:
 
     review_nuke_args:
         type: str
-        description: Nuke flags for the render. "-x" takes a render licence; add
-                     " -i" to use an interactive licence instead.
-        default_value: "-x"
+        description: Nuke flags for the review render. "-t" (terminal mode) takes a
+                     render licence; when none is free the worker retries with "-i"
+                     (interactive licence) by itself.
+        default_value: "-t"
 
     review_python:
         type: str
-        description: Python that runs the background MOV worker on the workstation.
-                     Empty = /opt/Shotgun/Python3/bin/python, else python3.
+        description: Python 3 that runs the background MOV worker (standard library
+                     only). Empty = /usr/bin/python3.
         default_value: ""
 
     review_deadline_sg_env:
         type: str
         description: File readable by the farm with SHOTGRID_URL, SCRIPT_NAME and
                      SHOTGRID_API_KEY (and SHOTGRID_HTTP_PROXY) lines, used by the
-                     farm job that uploads each MOV. Without it MOVs render locally.
+                     farm job to upload each MOV. Without it MOVs render on the
+                     workstation.
         default_value: ""
 
-    review_deadline_python:
+    review_deadline_nuke:
         type: str
-        description: Python on the farm nodes that runs the upload job.
-        default_value: python3
+        description: Nuke executable on the farm nodes. Empty = the same path as here.
+        default_value: ""
 
     review_deadline_pool:
         type: str
