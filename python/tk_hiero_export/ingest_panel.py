@@ -443,6 +443,29 @@ class IngestPanel(QtGui.QWidget):
         for cut in cuts:
             self.load_cut_list(cut)
 
+    def _add_selected(self):
+        paths = [self._model.filePath(i) for i in self._tree.selectionModel().selectedRows(0)]
+        if not paths:
+            self._say("select EXR files or folders in the browser first")
+            return
+        self.add_paths(paths)
+
+    def _add_folder(self):
+        start = self._prefs.get("last_folder", "") or ""
+        folder = QtGui.QFileDialog.getExistingDirectory(self, "Add folder of EXR plates", start)
+        if folder:
+            self.add_paths([folder])
+
+    def clear(self):
+        if self._running:
+            self._say("an ingest is running; clear the list when it has finished")
+            return
+        self._items, self._results, self._todo = [], {}, []
+        self._last_cut, self._last_unmatched = None, []
+        self._table.setRowCount(0)
+        self._progress.setRange(0, 1)
+        self._progress.setValue(0)
+
     def _check_choices(self, items):
         """Statuses and task templates ShotGrid does not have stop the row
         (one bad value would fail the whole batch of new Shots)."""
@@ -555,6 +578,9 @@ class IngestPanel(QtGui.QWidget):
             return
         expect = self._project_expect()
         settings = {"expected_first": self._app.get_setting("ingest_expected_first_frame")}
+        # a sheet and a cut list dropped together start two QC runs: Ingest
+        # waits for both
+        self._qc_pending = getattr(self, "_qc_pending", 0) + 1
         self._qc_running = True
         state = {"done": False}
 
@@ -568,7 +594,8 @@ class IngestPanel(QtGui.QWidget):
             if not state["done"]:
                 return
             timer.stop()
-            self._qc_running = False
+            self._qc_pending = max(0, getattr(self, "_qc_pending", 1) - 1)
+            self._qc_running = self._qc_pending > 0
             if self._planner:
                 self._planner.evaluate_all(self._items)
             self._refresh()

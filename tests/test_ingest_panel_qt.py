@@ -1,31 +1,131 @@
+"""The ingest panel in a real Qt (PySide2 like Hiero 15, or PySide6), opened the way Toolkit
+opens it (a derived __IngestPanel_TkWidgetWrapper__ class), against a fake
+ShotGrid and Toolkit. Buttons are clicked through their signals, so a missing
+or unwired handler fails here instead of in Hiero. Plates are real (tiny)
+EXRs, so plate QC, the shot sheet, the cut list and fast ingest all run their
+real code."""
+import csv
 import importlib
+import json
 import os
 import sys
+import time
 import types
 
 import pytest
 
-pytest.importorskip("PySide6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-PKG = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "python", "tk_hiero_export"))
+
+def _binding():
+    """PySide6 (Nuke 16) or PySide2 (Nuke / Hiero 13-15), whichever is here."""
+    for name in ("PySide6", "PySide2"):
+        try:
+            mod = __import__(name, fromlist=["QtCore", "QtGui", "QtWidgets"])
+            return mod.QtCore, mod.QtGui, mod.QtWidgets
+        except ImportError:
+            pass
+    pytest.skip("needs PySide6 or PySide2", allow_module_level=True)
 
 
-class FakeApp:
-    def __init__(self):
+QtCore, QtGui, QtWidgets = _binding()
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PKG = os.path.abspath(os.path.join(HERE, "..", "python", "tk_hiero_export"))
+sys.path.insert(0, HERE)
+from exr_fixture import write_sequence  # noqa: E402
+from test_fast_ingest import FakeSG, FakeTK  # noqa: E402
+
+EDL = """TITLE: EP1_v012
+FCM: NON-DROP FRAME
+
+001  A001 V     C        01:00:10:00 01:00:12:20 01:00:00:00 01:00:02:20
+* FROM CLIP NAME: STRM_E1_0010_plate.exr
+002  A002 V     C        02:00:00:00 02:00:01:00 01:00:02:20 01:00:03:20
+* LOC: 01:00:02:21 YELLOW STRM_E1_0020
+003  A003 V     C        03:00:00:00 03:00:01:00 01:00:03:20 01:00:04:20
+* FROM CLIP NAME: STRM_E1_0030
+004  A004 V     C        04:00:00:00 04:00:01:00 01:00:04:20 01:00:05:20
+* FROM CLIP NAME: STRM_E1_0040
+"""
+
+BUTTONS = ("Add selected", "Add folder...", "Load shot sheet...", "Load cut list...",
+           "Apply to selected rows", "Clear list", "Ingest", "Test MOV render",
+           "Retry failed MOVs", "Open MOV log", "Open report")
+
+
+# -- fakes ---------------------------------------------------------------------------
+class PanelSG(FakeSG):
+    def __init__(self, shots=()):
+        FakeSG.__init__(self)
+        self.db["Sequence"] = [{"type": "Sequence", "id": 1, "code": "EP_1"}]
+        self.db["Project"] = [{"type": "Project", "id": 93, "sg_frame_rate": 24.0}]
+        self.db["FilesystemLocation"] = []
+        self.schema = {"Project": ["sg_frame_rate"]}
+        for n, code in enumerate(shots):
+            self.db["Shot"].append({"type": "Shot", "id": 500 + n, "code": code,
+                                    "sg_sequence": {"type": "Sequence", "id": 1, "name": "EP_1"}})
+
+    def find(self, entity_type, filters, fields=None, **kw):
+        if kw.get("retired_only"):
+            return []
+        return FakeSG.find(self, entity_type, filters, fields)
+
+
+class MovTemplate(object):
+    def __init__(self, root):
+        self.root = root
+
+    def apply_fields(self, fields):
+        return os.path.join(self.root, "%(Sequence)s/%(Shot)s/p%(version)03d/"
+                                       "STR_%(Shot)s_reference_p%(version)03d.mov" % fields)
+
+
+class FakeApp(object):
+    def __init__(self, tmp_path, sg=None):
+        self.shotgun = sg or PanelSG()
+        self.sgtk = FakeTK(self.shotgun)
+        self.sgtk.shotgun, self.sgtk.roots = self.shotgun, {}
+        self.sgtk.paths_from_entity = lambda entity_type, entity_id: []
+        self.context = types.SimpleNamespace(project={"type": "Project", "id": 93, "name": "storm"})
         self.ingest_session = None
-        self.settings = {"ingest_auto_start": False, "ingest_browse_root": "",
-                         "ingest_sequence_rules": [], "ingest_strip_suffix": "",
-                         "ingest_default_shot_status": "ip", "ingest_dry_run": False}
+        self.template = MovTemplate(str(tmp_path / "movs"))
+        self.logs = []
+        self.settings = {
+            "ingest_browse_root": str(tmp_path), "ingest_auto_start": False,
+            "ingest_default_shot_status": "ip", "ingest_dry_run": False, "ingest_fast": True,
+            "ingest_allow_new_shots": True, "ingest_plate_extension": "exr",
+            "ingest_shot_pattern": r"^[A-Z0-9]+_[A-Z0-9]+_\d{4}$",
+            "ingest_sequence_pattern": r"^[A-Za-z0-9]+(_[A-Za-z0-9]+)*$",
+            "ingest_qc": True, "ingest_expected_first_frame": 1001, "ingest_default_handles": 0,
+            "ingest_edit_fps": 24.0, "ingest_plate_roots": "", "ingest_create_cut": True,
+            "exr_plate_published_file_type": "Plate", "default_task_filter": "[]",
+            "review_scope_field": "description", "review_submitting_for": "Plate ingest",
+            "review_burnins": True, "review_ocio_config": "aces_1.2",
+            "review_read_colorspace": "ACES - ACEScg", "review_write_colorspace": "Output - Rec.709",
+            "review_render_on": "local", "review_workers": 2, "review_nuke": "/apps/Nuke15.2",
+            "review_nuke_args": "-t",
+        }
 
-    def get_setting(self, k):
-        return self.settings.get(k)
+    def get_setting(self, name, default=None):
+        value = self.settings.get(name, default)
+        return default if value is None else value
 
-    def log_warning(self, msg):
-        pass
+    def get_template(self, name):
+        return self.template
+
+    def _log(self, msg):
+        self.logs.append(msg)
+
+    log_debug = log_info = log_warning = log_error = _log
+
+    def log_exception(self, msg):
+        import traceback
+
+        self.logs.append(msg + "\n" + traceback.format_exc())
 
 
-class MemPrefs:
+class MemPrefs(object):
     """Stands in for QSettings so tests never touch the artist's settings."""
     store = {}
 
@@ -36,18 +136,33 @@ class MemPrefs:
         self.store[key] = value
 
 
+# -- fixtures ------------------------------------------------------------------------
 @pytest.fixture
-def panel_mod(monkeypatch):
-    from PySide6 import QtCore, QtGui, QtWidgets
-    qt = types.ModuleType("sgtk.platform.qt")
-    ns = types.SimpleNamespace()
+def qapp():
+    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+@pytest.fixture
+def panel_mod(monkeypatch, tmp_path, qapp):
+    qt = types.ModuleType("sgtk.platform.qt")  # tk-core's Qt4-style QtGui: widgets included
+    gui = types.ModuleType("QtGui")
     for m in (QtGui, QtWidgets):
         for n in dir(m):
-            setattr(ns, n, getattr(m, n))
-    qt.QtCore, qt.QtGui = QtCore, ns
-    for name in ("sgtk", "sgtk.platform"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setitem(sys.modules, "sgtk.platform.qt", qt)
+            if not n.startswith("_"):
+                setattr(gui, n, getattr(m, n))
+    qt.QtCore, qt.QtGui = QtCore, gui
+    sgtk = types.ModuleType("sgtk")
+    sgtk.__file__ = str(tmp_path / "core" / "python" / "sgtk" / "__init__.py")
+    sgtk.platform = types.ModuleType("sgtk.platform")
+    sgtk.platform.qt = qt
+    sgtk.util = types.SimpleNamespace(
+        get_current_user=lambda tk: {"type": "HumanUser", "id": 88, "name": "Open Slate"})
+    sgtk.authentication = types.SimpleNamespace(serialize_user=lambda user: "SERIAL")
+    sgtk.get_authenticated_user = lambda: object()
+    sgtk.LogManager = lambda: types.SimpleNamespace(log_folder=str(tmp_path / "logs"))
+    for name, mod in (("sgtk", sgtk), ("sgtk.platform", sgtk.platform), ("sgtk.platform.qt", qt)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "nuke", raising=False)
     pkg = types.ModuleType("tkhe_qt")
     pkg.__path__ = [PKG]
     monkeypatch.setitem(sys.modules, "tkhe_qt", pkg)
@@ -56,80 +171,239 @@ def panel_mod(monkeypatch):
     monkeypatch.setattr(mod, "Prefs", MemPrefs)
     monkeypatch.setattr(mod.ingest, "load_choices", lambda app: {
         "statuses": ["wtg", "ip", "rdy"], "templates": ["Comp"], "cut_types": ["Plate"]})
+
+    def publish(sgtk_module, tk, sg, context, pattern, number, ptype, logger=None):
+        for row in sg.db["PublishedFile"]:
+            if row["code"] == pattern:
+                return row
+        return sg.create("PublishedFile", {"entity": context.entity, "path": {"local_path": pattern},
+                                           "version_number": number, "code": pattern})
+
+    monkeypatch.setattr(mod.fast_ingest.pp, "register_plate_publish", publish)
+    mod.started = []
+    monkeypatch.setattr(mod.review_dispatch.Dispatch, "start_local",
+                        lambda self, cmd, log: mod.started.append(cmd))
+    opened = []
+    monkeypatch.setattr(QtGui.QDesktopServices, "openUrl", staticmethod(lambda url: opened.append(url)))
+    mod.opened = opened
     yield mod
     for n in [n for n in sys.modules if n.startswith("tkhe_qt")]:
         del sys.modules[n]
 
 
-def test_panel_adds_plans_and_starts(panel_mod, tmp_path, monkeypatch):
-    from PySide6 import QtWidgets
-    qapp = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    d = tmp_path / "STRM_E3_0010"
-    d.mkdir()
-    for f in (1001, 1002):
-        (d / ("STRM_E3_0010.%04d.exr" % f)).write_bytes(b"x")
-    calls = {}
-    ing = panel_mod.ingest
-    monkeypatch.setattr(ing, "load_shots", lambda app: {})
-    monkeypatch.setattr(ing, "load_sequences", lambda app: set())
-    monkeypatch.setattr(ing, "settings_from_app", lambda app: {})
-    monkeypatch.setattr(panel_mod.ingest_timeline, "build_sequences",
-                        lambda items, log: (calls.setdefault("built", list(items)) and ["seq"], []))
-    monkeypatch.setattr(ing, "run_ingest", lambda app, seqs, items=None, options=None:
-                        calls.setdefault("ran", seqs) and calls.setdefault("items", items) and True)
-
-    panel = panel_mod.IngestPanel(FakeApp())
-    panel._auto.setChecked(False)
-    panel.add_paths([str(d)])
-    assert panel._table.rowCount() == 1
-    assert panel._table.item(0, panel_mod.C_SEQ).text() == "EP_3"
-    assert panel._table.item(0, panel_mod.C_MATCH).text() == "new shot + new sequence"
-    panel.start()
-    qapp.processEvents()
-    assert calls["ran"] == ["seq"] and panel._running
-    assert calls["items"][0].shot_status == "ip"  # app default status pre-selected
-    panel._app.ingest_session = types.SimpleNamespace(
-        results={"STRM_E3_0010": ("ok", "published")}, finalized=True)
-    panel._poll_session()
-    assert not panel._running
-    assert "ok" in panel._table.item(0, panel_mod.C_NOTES).text()
-
-
-def _panel_with_two_plates(panel_mod, tmp_path, monkeypatch):
-    from PySide6 import QtWidgets
-    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    for shot in ("STRM_E1_9998", "STRM_E1_9999"):
-        d = tmp_path / shot
-        d.mkdir()
-        (d / ("%s.1001.exr" % shot)).write_bytes(b"x")
-    ing = panel_mod.ingest
-    monkeypatch.setattr(ing, "load_shots", lambda app: {"STRM_E1_9998": {"sequence": "EP_1"}})
-    monkeypatch.setattr(ing, "load_sequences", lambda app: {"EP_1"})
-    monkeypatch.setattr(ing, "settings_from_app", lambda app: {})
-    panel = panel_mod.IngestPanel(FakeApp())
-    panel.add_paths([str(tmp_path)])
+def open_panel(mod, app):
+    """As tk-core's engine._create_widget does."""
+    wrapper = type("__IngestPanel_TkWidgetWrapper__", (mod.IngestPanel,), {})
+    panel = wrapper(app)
+    panel.show()
     return panel
 
 
-def test_bulk_status_and_dry_run_change_nothing(panel_mod, tmp_path, monkeypatch):
-    panel = _panel_with_two_plates(panel_mod, tmp_path, monkeypatch)
-    monkeypatch.setattr(panel_mod.ingest_timeline, "build_sequences",
-                        lambda *a: pytest.fail("dry run built a timeline"))
+def button(panel, text):
+    hits = [b for b in panel.findChildren(QtWidgets.QPushButton) if b.text().startswith(text)]
+    assert len(hits) == 1, "%r: %s" % (text, [b.text() for b in hits])
+    return hits[0]
+
+
+def wait(qapp, condition, timeout=30.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        qapp.processEvents()
+        if condition():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting")
+
+
+def wait_qc(qapp, panel):
+    wait(qapp, lambda: not getattr(panel, "_qc_running", False))
+
+
+def column(panel, mod, col):
+    """{shot: cell text} for one column."""
+    t = panel._table
+    return dict((t.item(r, mod.C_SHOT).text(), t.item(r, col).text()) for r in range(t.rowCount()))
+
+
+def log_text(panel):
+    return panel._log.toPlainText()
+
+
+def _plate(root, shot, name=None, **kw):
+    folder = root / "EP_1" / shot
+    kw.setdefault("fps", 24)
+    kw.setdefault("fill", lambda f: bytes([f % 251]))
+    write_sequence(str(folder), name or shot, kw.pop("first", 1001), kw.pop("last", 1010), **kw)
+    return folder
+
+
+# -- tests ---------------------------------------------------------------------------
+def test_panel_opens_like_toolkit_and_every_button_is_wired(panel_mod, tmp_path):
+    panel = open_panel(panel_mod, FakeApp(tmp_path))
+    texts = [b.text() for b in panel.findChildren(QtWidgets.QPushButton)]
+    for text in BUTTONS:
+        assert [t for t in texts if t.startswith(text)], text
+    unwired = [b.text() for b in panel.findChildren(QtWidgets.QPushButton)
+               if b.receivers(QtCore.SIGNAL("clicked()")) == 0]
+    assert not unwired
+    for name in ("_add_selected", "_add_folder", "clear", "_pick_sheet", "_pick_cut_list", "start"):
+        assert callable(getattr(panel, name))
+
+
+def test_add_selected_add_folder_and_clear(panel_mod, tmp_path, qapp, monkeypatch):
+    plates = tmp_path / "plates"
+    first = _plate(plates, "STRM_E1_0010")
+    second = _plate(plates, "STRM_E1_0020")
+    panel = open_panel(panel_mod, FakeApp(tmp_path))
+
+    button(panel, "Add selected").click()                     # nothing selected yet
+    assert panel._table.rowCount() == 0 and "select EXR files" in log_text(panel)
+
+    index = panel._model.index(str(first))
+    flags = QtCore.QItemSelectionModel.Select | QtCore.QItemSelectionModel.Rows
+    panel._tree.selectionModel().select(index, flags)
+    button(panel, "Add selected").click()
+    wait_qc(qapp, panel)
+    assert column(panel, panel_mod, panel_mod.C_MATCH) == {"STRM_E1_0010": "new shot"}
+    assert column(panel, panel_mod, panel_mod.C_SEQ) == {"STRM_E1_0010": "EP_1"}
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(second)))
+    button(panel, "Add folder").click()
+    wait_qc(qapp, panel)
+    assert sorted(column(panel, panel_mod, panel_mod.C_SHOT)) == ["STRM_E1_0010", "STRM_E1_0020"]
+    assert MemPrefs.store["last_folder"] == str(second)
+
+    button(panel, "Clear list").click()
+    assert panel._table.rowCount() == 0 and panel._items == []
+
+
+def test_bulk_status_dry_runs_and_sorting(panel_mod, tmp_path, qapp):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E1_9998")
+    _plate(plates, "STRM_E1_9999")
+    app = FakeApp(tmp_path, PanelSG(shots=["STRM_E1_9998"]))
+    panel = open_panel(panel_mod, app)
+    panel.add_paths([str(plates)])
+    wait_qc(qapp, panel)
+    assert set(column(panel, panel_mod, panel_mod.C_STATUS).values()) == {"ip"}  # app default
+
     panel._bulk_status.setCurrentText("rdy")
-    panel._apply_bulk()  # nothing highlighted -> every ticked row
+    button(panel, "Apply to selected rows").click()            # nothing highlighted: all ticked
     assert {i.shot_status for i in panel._items} == {"rdy"}
+
+    panel._in_place.setChecked(False)                          # full Hiero export, dry run
     panel._dry_run.setChecked(True)
-    panel.start()
-    notes = sorted(panel._table.item(r, panel_mod.C_NOTES).text()
-                   for r in range(panel._table.rowCount()))
-    assert notes[0].startswith("dry run: create Shot STRM_E1_9999")
-    assert notes[1].startswith("dry run: match Shot STRM_E1_9998")
+    button(panel, "Ingest").click()
+    notes = column(panel, panel_mod, panel_mod.C_NOTES)
+    assert notes["STRM_E1_9999"].startswith("dry run: create Shot STRM_E1_9999 in EP_1")
+    assert notes["STRM_E1_9998"].startswith("dry run: match Shot STRM_E1_9998")
     assert not panel._running and MemPrefs.store["status"] == "rdy"
 
+    panel._in_place.setChecked(True)                           # fast ingest, dry run
+    button(panel, "Ingest").click()
+    notes = column(panel, panel_mod, panel_mod.C_NOTES)
+    assert all(n.startswith("dry run: ") for n in notes.values())
+    assert not [c for c in app.shotgun.calls if c[0] in ("create", "update", "batch")]
+    assert not panel_mod.started
 
-def test_select_all_and_sorting_keep_rows_attached(panel_mod, tmp_path, monkeypatch):
-    panel = _panel_with_two_plates(panel_mod, tmp_path, monkeypatch)
     panel._table.sortItems(panel_mod.C_SHOT, panel_mod.QtCore.Qt.DescendingOrder)
     assert panel._item_at(0).shot_code == panel._table.item(0, panel_mod.C_SHOT).text()
     panel._select_all.setChecked(False)
     assert not any(i.enabled for i in panel._items)
+
+
+def test_drop_sheet_and_cut_list_then_fast_ingest_end_to_end(panel_mod, tmp_path, qapp):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E1_0010", last=1080, timecode=lambda f: (1, 0, 9, 16) if f == 1001 else None)
+    _plate(plates, "STRM_E1_0020", name="STRM_E1_0020_bg", last=1040)
+    _plate(plates, "STRM_E1_0030", last=1040, truncate_by=lambda f: 150 if f == 1020 else 0)
+    sheet = tmp_path / "shots.csv"
+    with open(str(sheet), "w", newline="") as handle:
+        w = csv.writer(handle)
+        w.writerow(["Shot", "Plate", "Scope of Work", "Submitting For", "Vendor"])
+        w.writerow(["STRM_E1_0010", str(plates / "EP_1" / "STRM_E1_0010"), "Remove rig", "WIP", "SlateX"])
+        w.writerow(["STRM_E1_0030", str(plates / "EP_1" / "STRM_E1_0030"), "Sky", "WIP", "SlateX"])
+    edl = tmp_path / "cut.edl"
+    edl.write_text(EDL)
+    app = FakeApp(tmp_path)
+    app.settings["ingest_plate_roots"] = str(plates)
+    panel = open_panel(panel_mod, app)
+
+    mime = QtCore.QMimeData()
+    mime.setUrls([QtCore.QUrl.fromLocalFile(str(sheet)), QtCore.QUrl.fromLocalFile(str(edl))])
+    panel.dropEvent(types.SimpleNamespace(mimeData=lambda: mime))
+    wait_qc(qapp, panel)
+
+    shots = column(panel, panel_mod, panel_mod.C_SHOT)
+    assert sorted(shots) == ["STRM_E1_0010", "STRM_E1_0020", "STRM_E1_0030"]
+    qc = column(panel, panel_mod, panel_mod.C_QC)
+    assert all(qc.values()) and "cut short" in qc["STRM_E1_0030"]
+    cut = column(panel, panel_mod, panel_mod.C_CUT)
+    assert cut["STRM_E1_0010"] == "#1 1009-1076 (timecode)"
+    assert cut["STRM_E1_0020"].startswith("#2 1001-")
+    assert "in the cut but no plate here: event 4 STRM_E1_0040" in log_text(panel)
+
+    button(panel, "Ingest").click()                            # fast ingest, for real
+    wait(qapp, lambda: panel._fast["done"])
+    panel._poll_fast()
+    assert not panel._running and panel._go.isEnabled()
+    sg = app.shotgun
+    made = dict((s["code"], s) for s in sg.db["Shot"])
+    assert sorted(made) == ["STRM_E1_0010", "STRM_E1_0020"]   # 0030 stopped by QC
+    assert made["STRM_E1_0010"]["sg_cut_order"] == 1 and made["STRM_E1_0010"]["description"] == "Remove rig"
+    notes = column(panel, panel_mod, panel_mod.C_NOTES)
+    assert notes["STRM_E1_0010"].startswith("ok: ") and notes["STRM_E1_0010"].endswith("| MOV queued")
+    assert len(panel_mod.started) == 1
+    jobs = [a for a in panel_mod.started[0] if a.endswith(".job.json")]
+    assert len(jobs) == 2 and all(os.path.isfile(j) for j in jobs)
+
+    report = json.load(open(os.path.join(os.path.dirname(panel._last_report), "ingest_report.json")))
+    assert (report["summary"]["plates"], report["summary"]["ingested"]) == (3, 2)
+    button(panel, "Open report").click()
+    assert panel_mod.opened and "report: " in log_text(panel)
+
+    job = panel_mod.review_job.read_job(jobs[0])
+    job.update(state="failed", error="no licence")
+    panel_mod.review_job.save_job(jobs[0], job)
+    panel._poll_fast()
+    assert any("FAILED: no licence" in n for n in column(panel, panel_mod, panel_mod.C_NOTES).values())
+    button(panel, "Retry failed MOVs").click()
+    assert len(panel_mod.started) == 2 and panel_mod.review_job.read_job(jobs[0])["state"] == "queued"
+    button(panel, "Open MOV log").click()
+    assert "job.render.log" in log_text(panel)
+
+
+def test_full_hiero_export_path_hands_the_timeline_over(panel_mod, tmp_path, qapp, monkeypatch):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E3_0010")
+    calls = {}
+    monkeypatch.setattr(panel_mod.ingest_timeline, "build_sequences",
+                        lambda items, log: (calls.setdefault("built", list(items)) and ["seq"], []))
+    monkeypatch.setattr(panel_mod.ingest, "run_ingest", lambda app, seqs, items=None, options=None:
+                        calls.setdefault("ran", seqs) and calls.setdefault("items", items) and True)
+    panel = open_panel(panel_mod, FakeApp(tmp_path))
+    panel._in_place.setChecked(False)
+    panel.add_paths([str(plates)])
+    wait_qc(qapp, panel)
+    assert column(panel, panel_mod, panel_mod.C_MATCH) == {"STRM_E3_0010": "new shot + new sequence"}
+    button(panel, "Ingest").click()
+    assert calls["ran"] == ["seq"] and panel._running
+    assert calls["items"][0].shot_status == "ip"
+    panel._app.ingest_session = types.SimpleNamespace(
+        results={"STRM_E3_0010": ("ok", "published")}, finalized=True)
+    panel._poll_session()
+    assert not panel._running
+    assert "ok" in column(panel, panel_mod, panel_mod.C_NOTES)["STRM_E3_0010"]
+
+
+def test_ingest_waits_for_every_qc_run(panel_mod, tmp_path, qapp):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E1_0010")
+    panel = open_panel(panel_mod, FakeApp(tmp_path))
+    panel._qc_pending, panel._qc_running = 1, True             # another QC still going
+    panel.add_paths([str(plates)])
+    wait(qapp, lambda: panel._qc_pending == 1)
+    assert panel._qc_running
+    button(panel, "Ingest").click()
+    assert "plate QC is still running" in log_text(panel) and not panel._running
