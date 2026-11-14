@@ -481,15 +481,39 @@ def _active_sequence(app, title):
     return sequence
 
 
+def preset_paths(preset):
+    """The export paths of a processor preset, "/" separated."""
+    try:
+        template = preset.properties().get("exportTemplate") or ()
+        return set(str(path).replace("\\", "/") for path, _task in template)
+    except Exception:
+        return set()
+
+
 def ensure_preset(app):
-    """The ingest export preset, created when it does not exist yet. None if it
-    cannot be made (the reason is shown)."""
+    """The ingest export preset, created when it does not exist yet, and
+    rebuilt when it still exports to other paths than the templates say (a
+    Hiero keeps its presets between sessions, so a template change - like
+    plates becoming Plates/<Sequence>/<Shot>/<Shot>.####.exr - would never
+    reach it). None if it cannot be made (the reason is shown)."""
     name = app.get_setting("ingest_preset_name")
     preset = find_preset(name)
     if preset is None:
         app.log_info("Preset '%s' not found, creating the defaults." % name)
         app.add_default_presets(overwrite=False)
         preset = find_preset(name)
+    elif hasattr(app, "ingest_preset_paths"):
+        try:
+            wanted = set(p.replace("\\", "/") for p in app.ingest_preset_paths())
+        except Exception as exc:
+            app.log_warning("Ingest preset paths not checked: %s" % exc)
+            wanted = None
+        have = preset_paths(preset)
+        if wanted and have != wanted:
+            app.log_info("Preset '%s' exports to %s; rebuilding it from the templates (%s)"
+                         % (name, sorted(have - wanted), sorted(wanted - have)))
+            app.install_ingest_preset()
+            preset = find_preset(name)
     if preset is None:
         _show_message(app, "Ingest", "The '%s' export preset could not be created." % name,
                       level="critical")

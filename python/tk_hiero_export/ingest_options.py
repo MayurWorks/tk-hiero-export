@@ -31,15 +31,22 @@ START_FRAME_KEYS = (("startFrameSource", "Custom"), ("startFrameIndex", None))
 
 
 class RunOptions(object):
-    """Run-wide choices. ``None`` means "leave the preset as it is"."""
+    """Run-wide choices. ``None`` means "leave the preset as it is".
+
+    ``fast``: the panel's own ingest (no Hiero export); ``in_place``: the
+    plates are published where they are instead of being copied into the
+    project; ``replace_plates``: a different plate already in the project is
+    moved to _old/<stamp>/ instead of stopping that shot."""
 
     def __init__(self, handles=None, start_frame=None, cut_type=None, dry_run=False,
-                 in_place=False):
+                 in_place=False, fast=None, replace_plates=False):
         self.handles = handles
         self.start_frame = start_frame
         self.cut_type = cut_type
         self.dry_run = dry_run
         self.in_place = in_place
+        self.fast = in_place if fast is None else fast
+        self.replace_plates = replace_plates
 
 
 def tags_for(item, in_place=False):

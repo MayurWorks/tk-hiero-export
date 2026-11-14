@@ -1,6 +1,7 @@
-"""render_review.py against a fake Nuke: the graph (slate as frame 1, plate
-with burn-ins, explicit inputs), knob fallbacks, the render range, the upload,
-the self-test and the studio-template path."""
+"""render_review.py against a fake Nuke: the graph (the studio's Netflix slate
+group pasted from resources/review/netflix_slate.nk on the frame before the
+plate, the studio burn-ins, ProRes 4444 writes in HD and 4K), knob fallbacks,
+the render range, the upload, the self-test and the studio-template path."""
 import importlib.util
 import os
 import re
@@ -18,9 +19,12 @@ ENUMS = {
     ("Read", "colorspace"): ["default", "ACES - ACES2065-1", "ACES - ACEScg", "Output - Rec.709"],
     ("Write", "colorspace"): ["default", "ACES - ACEScg", "Output - Rec.709", "Output - sRGB"],
     ("Write", "file_type"): ["", "exr", "jpeg", "mov"],
-    ("Write", "mov64_codec"): ["appr\tApple ProRes 4444", "apcn\tApple ProRes 422",
-                               "h264\tH.264", "mjpa\tMotion JPEG A"],
+    ("Write", "mov64_codec"): ["appr\tApple ProRes", "h264\tH.264", "mjpa\tMotion JPEG A"],
+    ("Write", "mov_prores_codec_profile"): ["ProRes 4:4:4:4 XQ 12-bit", "ProRes 4:4:4:4 12-bit",
+                                            "ProRes 4:2:2 HQ 10-bit", "ProRes 4:2:2 10-bit"],
     ("Reformat", "resize"): ["none", "width", "height", "fit", "fill", "distort"],
+    ("Reformat", "type"): ["to format", "to box", "scale"],
+    ("Group", "slate_type"): ["Shot", "Asset"],
     ("Text2", "xjustify"): ["left", "center", "right", "justify"],
     ("Text2", "yjustify"): ["top", "center", "bottom", "baseline"],
 }
@@ -28,8 +32,9 @@ KNOBS = {
     "Root": ["colorManagement", "OCIO_config", "format", "fps", "first_frame", "last_frame"],
     "Read": ["file", "format", "first", "last", "origfirst", "origlast", "before", "after",
              "on_error", "colorspace"],
-    "Reformat": ["format", "resize", "black_outside"],
-    "Text2": ["message", "box", "xjustify", "yjustify", "global_font_scale", "color"],
+    "Reformat": ["format", "resize", "black_outside", "type", "box_width", "box_height",
+                 "box_fixed", "pbb"],
+    "Text2": ["message", "box", "xjustify", "yjustify", "global_font_scale", "color", "font"],
     "Rectangle": ["area", "color"],
     "Constant": ["format", "color"],
     "FrameHold": ["firstFrame"],
@@ -38,7 +43,9 @@ KNOBS = {
     "Switch": ["which"],
     "ColorBars": [],
     "Write": ["file", "file_type", "colorspace", "mov64_codec", "mov64_fps", "create_directories",
-              "first", "last", "use_limit", "_jpeg_quality"],
+              "first", "last", "use_limit", "_jpeg_quality", "mov64_format",
+              "mov_prores_codec_profile", "mov_h264_codec_profile", "mov64_quality"],
+    "Group": [],  # knobs come from the pasted .nk
 }
 
 
@@ -49,7 +56,10 @@ class Knob(object):
     def values(self):
         return ENUMS[(self.node.cls, self.name)]
 
-    def setValue(self, value):
+    def setValue(self, value, *more):
+        if self.name == "font" and self.node.cls == "Text2":  # FreeType knob: (family, style)
+            self._value = (value,) + more
+            return
         allowed = ENUMS.get((self.node.cls, self.name))
         if allowed is not None:
             names = [v.split("\t")[0] for v in allowed]
@@ -67,13 +77,16 @@ class Knob(object):
     def setExpression(self, text):
         self.expression = text
 
+    def clearAnimated(self):
+        self.expression = None
+
 
 class Node(object):
-    def __init__(self, nuke, cls):
+    def __init__(self, nuke, cls, knobs=None):
         if cls not in KNOBS:
             raise RuntimeError("unknown node class %s" % cls)
         self.cls, self.inputs, self._name = cls, {}, "%s%d" % (cls, len(nuke.all) + 1)
-        self._knobs = dict((k, Knob(self, k)) for k in KNOBS[cls])
+        self._knobs = dict((k, Knob(self, k)) for k in list(KNOBS[cls]) + list(knobs or ()))
         nuke.all.append(self)
 
     def knobs(self):
@@ -93,9 +106,10 @@ class Node(object):
 
 
 class FakeNuke(object):
-    def __init__(self, fail_execute=False):
+    def __init__(self, fail_execute=False, fail_paste=False):
         self.all, self.executed, self.formats, self.saved = [], [], [], []
-        self.fail_execute = fail_execute
+        self.pasted, self.multiple = [], []
+        self.fail_execute, self.fail_paste = fail_execute, fail_paste
         self._root = Node(self, "Root")
         self._root.setName("root")
         nuke = self
@@ -114,6 +128,33 @@ class FakeNuke(object):
 
     def toNode(self, name):
         return next((n for n in self.all if n.name() == name), None)
+
+    def selectedNodes(self):
+        return []
+
+    def nodePaste(self, path):
+        """Like Nuke: the group from the .nk, with the knobs its header adds
+        (and the values it sets, expressions as expressions)."""
+        if self.fail_paste:
+            raise RuntimeError("paste failed")
+        text = open(path).read()
+        header = text[text.index("Group {"):]
+        header = header[:header.index("\n}\n")]
+        names = re.findall(r"addUserKnob \{\d+ (\w+)", header)
+        group = Node(self, "Group", names)
+        group.setName(re.search(r"^ name (\S+)$", header, re.M).group(1))
+        for name, value in re.findall(r"^ (f_\w+|active_frame|thumbnail_frame) (.+)$", header, re.M):
+            if value.startswith("{{"):
+                group[name].expression = value
+            else:
+                group[name]._value = value.strip('"')
+        self.pasted.append(path)
+
+    def executeMultiple(self, nodes, ranges):
+        self.multiple.append([n.name() for n in nodes])
+        for node in nodes:
+            for first, last, incr in ranges:
+                self.execute(node, first, last, incr)
 
     def scriptSaveAs(self, path, overwrite=0):
         self.saved.append(path)
@@ -137,10 +178,17 @@ class FakeNuke(object):
 
 
 @pytest.fixture
-def rr():
+def rr(tmp_path, monkeypatch):
     spec = importlib.util.spec_from_file_location("render_review_t", os.path.join(PKG, "render_review.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    fonts = tmp_path / "fonts"
+    fonts.mkdir()
+    for name in ("LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"):
+        (fonts / name).write_bytes(b"ttf")
+    monkeypatch.setattr(module, "FONTS", (str(fonts / "LiberationSans-Regular.ttf"),))
+    monkeypatch.setattr(module, "FONTS_BOLD", (str(fonts / "LiberationSans-Bold.ttf"),))
+    monkeypatch.setattr(module, "DEFAULT_LOGO", str(tmp_path / "no_logo_here.png"))
     return module
 
 
@@ -165,61 +213,164 @@ def _job(tmp_path, **extra):
     return str(path), job
 
 
-def test_graph_slate_first_frame_then_plate(rr, tmp_path):
+def test_graph_netflix_slate_after_burnins_prores_hd(rr, tmp_path):
     nuke = FakeNuke()
     path, job = _job(tmp_path)
     mov, thumb, warnings = rr.render(nuke, job)
+    assert not warnings, warnings
     assert os.path.isfile(mov) and thumb and os.path.isfile(thumb)
+    assert nuke.pasted == [rr.SLATE_NK]
     assert nuke.executed[0] == ("ReviewWrite", 1000, 1085)  # slate frame + plate
     assert nuke.executed[1] == ("ThumbWrite", 1043, 1043)
-    switch = nuke.toNode("SlateSwitch")
-    assert switch["which"].expression == "frame < 1001"
-    assert switch.inputs[0].name() == "BurnFrame"              # 0: plate with burn-ins
-    slate_end = switch.inputs[1]
-    assert slate_end.cls == "Rectangle" and slate_end.name() == "SlateGrey10"
-    merge = nuke.toNode("SlateThumbOver")
-    assert merge.inputs[1].name() == "SlateThumbPos"           # A: the frame of the shot
-    assert nuke.toNode("SlateHold")["firstFrame"].value() == 1043
+    slate = nuke.toNode("SX_NETFLIX_SLATE")
+    assert slate.inputs[0].name() == "BurnFrame"              # the burnt-in plate goes in
     write = nuke.toNode("ReviewWrite")
-    assert write.inputs[0] is switch
-    assert write["file_type"].value() == "mov" and write["mov64_codec"].value() == "h264"
+    assert write.inputs[0] is slate and len(nuke.multiple) == 0
+    assert write["file_type"].value() == "mov" and write["mov64_codec"].value() == "appr"
+    assert write["mov_prores_codec_profile"].value() == "ProRes 4:4:4:4 12-bit"
+    assert write["mov64_format"].value() == "mov (QuickTime / MOV)"
     assert write["colorspace"].value() == "Output - Rec.709"
+    work = nuke.toNode("ToWork")
+    assert work["format"].value() == "SX_HD" and work["resize"].value() == "fit"
+    assert work["black_outside"].value() is True
     assert nuke.toNode("PlateRead")["file"].value() == "/plates/STRM_E6_1450.%04d.exr"
     assert nuke.toNode("PlateRead")["colorspace"].value() == "ACES - ACEScg"
     assert nuke.toNode("PlateRead")["before"].value() == "black"
-    assert nuke.toNode("PlateRead")["format"].value() == "SX_PLATE"
-    assert "4448 3096 2.0 SX_PLATE" in nuke.formats
-    assert nuke.root()["OCIO_config"].value() == "aces_1.2"
+    assert nuke.root()["format"].value() == "SX_HD"
     assert nuke.root()["first_frame"].value() == 1000
     assert nuke.saved == [os.path.splitext(mov)[0] + ".nk"]
-    assert not warnings, warnings
+    assert nuke.toNode("SlateSwitch") is None                 # the group switches itself
 
 
-def test_slate_text_is_escaped_and_shows_sheet_columns(rr, tmp_path):
+def test_slate_fields_are_filled_and_expressions_replaced(rr, tmp_path):
     nuke = FakeNuke()
     path, job = _job(tmp_path)
     rr.render(nuke, job)
-    texts = dict((n.name(), n["message"].value()) for n in nuke.all if n.cls == "Text2")
-    assert texts["SlateScope"] == "Remove \\[rig\\] & \\$wire"
-    assert texts["SlateTitle"] == "storm" and texts["SlateSubmit"] == "WIP"
-    values = [texts["SlateValue%d" % i] for i in range(len(rr.SLATE_ROWS))]
-    assert "106" in values and "OpenSlate" in values
-    assert "Lens Info: 35mm" in texts["SlateNotes"]
-    assert texts["BurnFrame"].startswith("[frame]")          # TCL left live on purpose
-    assert nuke.toNode("SlateText") is None
-    sizes = [n["global_font_scale"].value() for n in nuke.all if n.cls == "Text2"]
-    assert all(0.1 < s < 0.7 for s in sizes)                  # no font_size knob: scaled
+    g = nuke.toNode("SX_NETFLIX_SLATE")
+    value = lambda k: g[k].value()
+    assert value("f_version_name") == "STR_scEP_6_STRM_E6_1450_reference_p001"
+    assert value("f_shot_name") == "STRM_E6_1450" and value("f_show") == "storm"
+    assert value("f_submitting_for") == "WIP" and value("f_episode") == "106"
+    assert value("f_vendor") == "OpenSlate" and value("f_media_color") == "Rec709"
+    assert value("f_vfx_scope_of_work") == "Remove (rig) & wire"   # TCL-safe
+    assert (value("f_frames_first"), value("f_frames_last"), value("f_frames_duration")) == (1000, 1085, 85)
+    assert g["f_frames_first"].expression is None                 # the template's expression cleared
+    assert (value("active_frame"), value("thumbnail_frame")) == (1000, 1043)
+    assert (value("f_opt1_key"), value("f_opt1_value")) == ("Lens Info", "35mm")
+    assert value("slate_type") == "Shot" and value("enable_logo") is False
+    assert value("font").endswith("LiberationSans-Regular.ttf")
+    assert value("font_bold").endswith("LiberationSans-Bold.ttf")
 
 
-def test_codec_falls_back_to_prores_and_colour_to_next_candidate(rr, tmp_path, monkeypatch):
-    monkeypatch.setitem(ENUMS, ("Write", "mov64_codec"), ["appr\tApple ProRes 4444", "apcn\tApple ProRes 422"])
+def test_burnins_follow_the_studio_layout(rr, tmp_path):
+    nuke = FakeNuke()
+    path, job = _job(tmp_path, slate=dict(_job(tmp_path)[1]["slate"], NOTES="first pass [wip]"))
+    rr.render(nuke, job)
+    texts = dict((n.name(), n) for n in nuke.all if n.cls == "Text2")
+    assert texts["BurnVendor"]["message"].value() == "OpenSlate"
+    assert texts["BurnVersion"]["message"].value() == "STR_scEP_6_STRM_E6_1450_reference_p001"
+    assert re.match(r"\d{4}/\d\d/\d\d$", texts["BurnDate"]["message"].value())
+    assert texts["BurnNote"]["message"].value() == "first pass \\[wip\\]"
+    assert texts["BurnTimecode"]["message"].value() == "[timecode]"   # TCL left live
+    assert texts["BurnFrame"]["message"].value() == "[frame]"
+    assert texts["BurnVersion"]["xjustify"].value() == "center"
+    assert texts["BurnFrame"]["xjustify"].value() == "right"
+    assert texts["BurnVendor"]["font"].value() == ("Open Sans", "Regular")
+    top = texts["BurnVendor"]["box"].value()
+    assert top[1] > 1000 and top[3] <= 1080                        # along the top of HD
+    assert texts["BurnFrame"]["box"].value()[3] <= 30               # along the bottom
+    assert abs(texts["BurnVendor"]["global_font_scale"].value() - 0.19) < 1e-6  # 38 px at UHD
+
+
+def test_4k_and_hd_movs_in_one_pass(rr, tmp_path):
+    nuke = FakeNuke()
+    mov4k = str(tmp_path / "mov" / "4K" / "STRM_E6_1450.mov")
+    path, job = _job(tmp_path, formats=["HD", "4K"], mov_4k=mov4k)
+    rr.render(nuke, job)
+    assert nuke.multiple == [["ReviewWrite", "ReviewWrite4K"]]
+    assert os.path.isfile(mov4k) and os.path.isfile(job["mov"])
+    assert nuke.root()["format"].value() == "SX_UHD"
+    hd = nuke.toNode("ReviewWrite").inputs[0]
+    assert hd.name() == "ToHDMov" and hd["format"].value() == "SX_HD"
+    assert hd.inputs[0] is nuke.toNode("SX_NETFLIX_SLATE")
+    assert nuke.toNode("ReviewWrite4K").inputs[0] is nuke.toNode("SX_NETFLIX_SLATE")
+    burn = nuke.toNode("BurnVendor")
+    assert abs(burn["global_font_scale"].value() - 0.38) < 1e-6    # the studio script's size
+
+
+def test_logo_on_the_burnins_and_the_slate(rr, tmp_path):
+    logo = tmp_path / "OS_3d_00000.png"
+    logo.write_bytes(b"png")
+    nuke = FakeNuke()
+    path, job = _job(tmp_path, vendor_logo=str(logo))
+    rr.render(nuke, job)
+    assert nuke.toNode("BurnLogoRead")["file"].value() == str(logo)
+    over = nuke.toNode("BurnLogoOver")
+    assert over.inputs[1].name() == "BurnLogoPos" and nuke.toNode("BurnVendor").inputs[0] is over
+    g = nuke.toNode("SX_NETFLIX_SLATE")
+    assert g["enable_logo"].value() is True and g["file"].value() == str(logo)
+
+
+def test_builtin_slate_when_the_group_cannot_be_loaded(rr, tmp_path):
+    nuke = FakeNuke(fail_paste=True)
+    path, job = _job(tmp_path)
+    mov, thumb, warnings = rr.render(nuke, job)
+    assert os.path.isfile(mov)
+    switch = nuke.toNode("SlateSwitch")
+    assert switch["which"].expression == "frame < 1001"
+    assert switch.inputs[0].name() == "BurnFrame" and switch.inputs[1].name() == "SlateGrey10"
+    assert any("built-in slate used" in w for w in warnings)
+    nuke = FakeNuke()
+    path, job = _job(tmp_path, slate_nk=str(tmp_path / "missing.nk"))
+    warnings = rr.render(nuke, job)[2]
+    assert nuke.toNode("SlateSwitch") is not None and any("not found" in w for w in warnings)
+
+
+def test_codec_choice_and_fallbacks(rr, tmp_path, monkeypatch):
+    nuke = FakeNuke()
+    path, job = _job(tmp_path, codec="h264")
+    rr.render(nuke, job)
+    assert nuke.toNode("ReviewWrite")["mov64_codec"].value() == "h264"
+    monkeypatch.setitem(ENUMS, ("Write", "mov64_codec"), ["h264\tH.264", "mjpa\tMotion JPEG A"])
     monkeypatch.setitem(ENUMS, ("Write", "colorspace"), ["default", "rec709", "sRGB"])
     nuke = FakeNuke()
     path, job = _job(tmp_path, write_colorspace="Output - Rec.709")
-    rr.render(nuke, job)
+    warnings = rr.render(nuke, job)[2]
     write = nuke.toNode("ReviewWrite")
-    assert write["mov64_codec"].value() == "apcn"
-    assert write["colorspace"].value() == "rec709"
+    assert write["mov64_codec"].value() == "h264" and write["colorspace"].value() == "rec709"
+    assert any("prores4444 not available, h264 used" in w for w in warnings)
+
+
+def test_netflix_fields_from_the_sheet(rr):
+    job = {"first": 1001, "last": 1110, "cut_in": 1009, "cut_out": 1102, "shot": "STRM_E3_0214",
+           "version_code": "STRM_E3_0214", "project": "storm", "sequence": "EP_3",
+           "slate": {"SHOT": "STRM_E3_0214", "VERSION": "STRM_E3_0214", "SHOT_TYPES": "2d comp",
+                     "SHOT_DESCRIPTION": "Hero walks in", "NOTES": "plate as shot", "SCENE": "12",
+                     "CUT": "1009 - 1102", "HANDLES": "8", "RESOLUTION": "4448x3096", "FPS": "24",
+                     "LENS": "35mm", "CAMERA": "A", "ROLL": "A003", "TAKE": "4",
+                     "SCOPE": "{remove} [rig]\\ $", "EPISODE": "3"}}
+    f = rr.netflix_fields(job)
+    assert f["f_shot_types"] == "2d comp" and f["f_shot_description"] == "Hero walks in"
+    assert f["f_submission_note"] == "plate as shot" and f["f_scene"] == "12"
+    assert f["f_show"] == "storm" and f["f_vendor"] == "Open Slate" and f["f_episode"] == "3"
+    assert f["f_sequence_name"] == "EP_3" and f["f_vfx_scope_of_work"] == "(remove) (rig)/"
+    assert (f["f_frames_first"], f["f_frames_last"], f["f_frames_duration"]) == (1000, 1110, 110)
+    opts = [(f["f_opt%d_key" % n], f["f_opt%d_value" % n]) for n in range(1, 7)]
+    assert opts[:3] == [("Cut In/Out", "1009 - 1102"), ("Handles", "8"), ("Plate", "4448x3096 @ 24 fps")]
+    assert opts[3:] == [("Camera", "A"), ("Lens", "35mm"), ("Roll", "A003")]   # six at most
+
+
+def test_the_slate_resource_is_the_studio_group(rr):
+    text = open(rr.SLATE_NK).read()
+    header = text[text.index("Group {"):text.index("\n}\n")]
+    knobs = set(re.findall(r"addUserKnob \{\d+ (\w+)", header))
+    wanted = set(rr.netflix_fields({"first": 1001, "last": 1002, "cut_in": 1001, "cut_out": 1002}))
+    assert wanted | {"slate_type", "font", "font_bold", "enable_logo", "file"} <= knobs
+    assert " name SX_NETFLIX_SLATE\n" in header and "\n onCreate " not in header
+    assert text.count("{") == text.count("}")
+    assert text.count("end_group") == len(re.findall(r"^\s*Group \{\s*$", text, re.M)) == 22
+    assert set(re.findall(r"push \$(N[0-9a-f]+)", text)) <= set(re.findall(r"set (N[0-9a-f]+) \[stack", text))
+    assert "Netflix VFX Template Slate" in header and "v0.0.6" in header
 
 
 def test_main_renders_uploads_and_marks_done(rr, tmp_path, monkeypatch):
@@ -267,8 +418,10 @@ def test_upload_failure_is_reported(rr, tmp_path, monkeypatch):
 def test_selftest_renders_colour_bars_without_shotgrid(rr, tmp_path, capsys):
     nuke = FakeNuke()
     assert rr.main(["--selftest", str(tmp_path)], nuke=nuke) == 0
-    assert "SELFTEST OK" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "SELFTEST OK" in out and "netflix slate" in out
     assert nuke.toNode("PlateRead").cls == "ColorBars"
+    assert nuke.toNode("SX_NETFLIX_SLATE")["f_shot_types"].value() == "2D comp"
 
 
 def test_studio_template_tokens(rr, tmp_path):

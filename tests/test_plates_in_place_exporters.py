@@ -164,14 +164,14 @@ def test_tagged_clip_is_not_copied_and_its_own_files_become_the_plate(pkg):
     _run_copy(pkg, TrackItem(tags=[IN_PLACE]))
     assert pkg.calls.copied == 0
     assert pkg.calls.registered == ["/OSMOR/jobs/SlateX/Plates/STRM_E1_9999.####.exr"]
-    assert ("STRM_E1_9999", "ok", "p001 in place") in pkg.calls.recorded
+    assert ("STRM_E1_9999", "ok", "STRM_E1_9999.####.exr in place") in pkg.calls.recorded
 
 
 def test_untagged_clip_is_copied_and_the_copy_registered(pkg):
     _run_copy(pkg, TrackItem())
     assert pkg.calls.copied == 1
     assert pkg.calls.registered[0].startswith("/jobs/SlateX/storm/Projects/Plates/")
-    assert ("STRM_E1_9999", "ok", "p001") in pkg.calls.recorded
+    assert ("STRM_E1_9999", "ok", "x.####.exr") in pkg.calls.recorded
 
 
 def test_nuke_script_reads_the_clip_itself_in_place(pkg, monkeypatch):

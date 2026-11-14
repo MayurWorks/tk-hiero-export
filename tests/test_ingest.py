@@ -218,3 +218,53 @@ def test_execute_processor_wraps_bare_sequences(monkeypatch):
     ingest.execute_processor("preset", [seq, already])
     assert isinstance(seen["items"][0], FakeWrapper) and seen["items"][0].item() is seq
     assert seen["items"][1] is already
+
+
+# ---- the ingest preset follows the templates ------------------------------------
+class _Preset:
+    def __init__(self, name, paths):
+        self._name, self._paths = name, paths
+
+    def name(self):
+        return self._name
+
+    def properties(self):
+        return {"exportTemplate": tuple((p, object()) for p in self._paths)}
+
+
+class _PresetApp:
+    NEW = ("Artists/{sequence}/{shot}/Nuke/comp/{shot}_comp_v{tk_version}.nk",
+           "Projects/Plates/{sequence}/{shot}/mov/HD/{shot}.mov",
+           "Projects/Plates/{sequence}/{shot}/{shot}.####.exr")
+
+    def __init__(self, store):
+        self.store, self.installed, self.logs = store, 0, []
+
+    def get_setting(self, name):
+        return {"ingest_preset_name": "SX Ingest"}[name]
+
+    def ingest_preset_paths(self):
+        return self.NEW
+
+    def install_ingest_preset(self):
+        self.installed += 1
+        self.store[0] = _Preset("SX Ingest", self.NEW)
+        return self.store[0]
+
+    def log_info(self, msg):
+        self.logs.append(msg)
+
+    log_warning = log_info
+
+
+def test_a_preset_with_old_plate_paths_is_rebuilt(monkeypatch):
+    old = ("Artists/{sequence}/{shot}/Nuke/comp/{shot}_comp_v{tk_version}.nk",
+           "Projects/Plates/{sequence}/{shot}/p{tk_version}/ref/STR_sc{sequence}_{shot}_reference_p{tk_version}.mov",
+           "Projects/Plates/{sequence}/{shot}/p{tk_version}/exr/STR_sc{sequence}_{shot}_plate_p{tk_version}.####.exr")
+    store = [_Preset("SX Ingest", old)]
+    monkeypatch.setattr(ingest, "find_preset", lambda name: store[0] if store[0].name() == name else None)
+    app = _PresetApp(store)
+    preset = ingest.ensure_preset(app)
+    assert app.installed == 1 and ingest.preset_paths(preset) == set(_PresetApp.NEW)
+    assert "rebuilding it from the templates" in app.logs[0]
+    assert ingest.ensure_preset(app) is preset and app.installed == 1   # up to date: left alone

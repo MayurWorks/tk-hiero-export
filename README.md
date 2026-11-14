@@ -79,6 +79,35 @@ Hiero menu → **SlateX: Ingest EXR Plates...**
 
 The panel builds one Hiero timeline per ShotGrid Sequence (bin "Ingest <date time>") and runs the same ingest as "Ingest Active Sequence", so the gate, plate publish, report and Note are identical. Settings: `ingest_auto_start`, `ingest_sequence_rules`, `ingest_strip_suffix`, `ingest_browse_root`.
 
+## Where plates and review MOVs go
+
+Every ingest copies the plate into the project, named after the shot, whatever the client called it:
+
+```
+Projects/Plates/EP_3/STRM_E3_0214/STRM_E3_0214.####.exr     the plate (template shot_plate)
+Projects/Plates/EP_3/STRM_E3_0214/mov/HD/STRM_E3_0214.mov   review MOV, uploaded to the Version
+Projects/Plates/EP_3/STRM_E3_0214/mov/4K/STRM_E3_0214.mov   with review_formats: HD,4K
+Projects/Plates/EP_3/STRM_E3_0214/_old/<date_time>/         a plate that was replaced
+```
+
+- **Fast ingest** (default) copies the frames 8 at a time (`ingest_copy_workers`) into a hidden staging folder, checks every size, then moves them into place - a failed copy leaves nothing behind. The PublishedFile ("Plate") and the Version (`STRM_E3_0214`) point at the copy; the source is left alone. With **Start frame** ticked the copy is renumbered (cut in/out follow).
+- **Full Hiero export** (Fast ingest unticked) copies to the same names: `template_copy_path` is `shot_plate`. The panel rebuilds the ingest export preset by itself when it still points at old paths.
+- **Same plate again**: nothing is copied, the existing publish is reused. **Another plate already there**: that shot stops, unless **Replace existing plates** is ticked (never remembered) - then the old frames go to `_old/<date_time>/`, the new plate is published as the next version, and the Version gets the new frames and a new MOV.
+- **Keep plates where they are** publishes the EXRs in place (the old behaviour) - only for plates that already sit in their final location. `sx-ingest run --in-place` does the same headless.
+- Nuke's project settings read plates from `shot_plate`, so a shot opened in Nuke finds the copied plate on its own.
+
+## Review MOV: the Netflix slate
+
+`render_review.py` (Nuke `-t`, in the background) builds the same graph as the studio's slate script:
+plate (ACEScg) → fitted to HD (UHD when a 4K MOV is wanted; a 4448x3096 plate is pillarboxed, never cropped) → burn-ins → the **Netflix VFX Template Slate** group → Write (mov, Apple ProRes 4444 12-bit, `Output - Rec.709`).
+
+- The slate group is the studio's own, from `script_struct.nk`: `resources/review/netflix_slate.nk` (`SX_NETFLIX_SLATE`, Netflix template v0.0.6). Its fields are filled per shot: Show, Submitting For, Version Name, Date, Shot Types, Shot Description, VFX Scope Of Work, Submission Note, Vendor, Shot Name, Episode, Sequence Name, Scene, Frames (slate frame - last (duration)), Media Color, and up to six optional fields (Cut In/Out, Handles, Plate size @ fps, then any other shot-sheet columns). Empty fields are hidden, as in the template. Shot-sheet columns map by name: *Shot Types*, *Shot Description*, *Submission Note* (or *Notes*), *Scene*, *Episode*, *Vendor*, *Show*, *Media Color*.
+- The slate is the frame before the plate (1000 for a 1001 plate) and shows a frame of the shot from the middle of the cut.
+- Burn-ins on every plate frame, as in the studio script: logo + vendor (top left), version name (top centre), date (top right), submission note (bottom left), timecode (bottom centre), frame (bottom right), Open Sans.
+- Settings: `review_slate_nk`, `review_codec` (`prores4444`, `prores422hq`, `h264`), `review_formats` (`HD`, `HD,4K`), `review_vendor`, `review_vendor_logo`, `review_media_color`, `review_show`, `review_burnins`. The slate fonts are Liberation Sans from `/usr/share/fonts`.
+- **Test MOV render** in the panel renders a colour-bars MOV with this slate and prints any warning (font, codec, slate group) - the quickest check on a new workstation or Nuke.
+- If the slate group cannot be loaded, the MOV still renders with the built-in slate and the job log says why.
+
 ## Plate QC, cut lists and headless ingest
 
 ### Plate QC

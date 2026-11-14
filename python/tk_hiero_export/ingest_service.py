@@ -212,21 +212,51 @@ def apply_cut_list(path, items, planner, handles=0, plate_roots=(), fps=24.0):
     return cut, new_items, unmatched
 
 
-def blocking_checks(items, sg, project, options, roots=()):
+def blocking_checks(items, sg, project, options, roots=(), plate_template=None):
     """
     What must not run: (runnable, {id(item): reason}, warnings). Deleted
-    Shots that still own folders, frame numbers a custom start frame would
-    change.
+    Shots that still own folders; in place, frame numbers a custom start
+    frame would change; copying, a different plate already in the project
+    (unless Replace plates).
     """
     blocked = {}
     for item, why, _ids in ingest_options.orphaned_folder_conflicts(sg, project, items):
         blocked[id(item)] = why
     for item, why in ingest_options.renumber_conflicts({}, items, options):
         blocked.setdefault(id(item), why)
+    if plate_template is not None and not options.in_place:
+        for item in items:
+            text, stop = fast_ingest.plate_plan(item, plate_template, options)
+            if stop:
+                blocked.setdefault(id(item), text)
     runnable = [i for i in items if id(i) not in blocked]
-    warnings = ["%s is outside project storage; it becomes the plate's final path, so it must never move"
-                % p for p in ingest_options.outside_storage([i.sequence.pattern for i in runnable], roots)]
+    warnings = []
+    if options.in_place:
+        warnings = ["%s is outside project storage; it becomes the plate's final path, so it must "
+                    "never move" % p for p in ingest_options.outside_storage(
+                        [i.sequence.pattern for i in runnable], roots)]
     return runnable, blocked, warnings
+
+
+def plate_template(get_template, options):
+    """The tk template plates are copied to, None when they stay in place.
+    Raises when copying but template_copy_path gives no template."""
+    if options.in_place:
+        return None
+    try:
+        template = get_template("template_copy_path")
+    except Exception as exc:
+        raise ValueError("the plate template (template_copy_path) is not usable: %s" % exc)
+    if template is None:
+        raise ValueError("template_copy_path names no template, so plates cannot be copied "
+                         "into the project (or tick Keep plates where they are)")
+    return template
+
+
+def review_formats(text):
+    formats = [f.strip().upper() for f in str(text or "HD").replace(";", ",").split(",") if f.strip()]
+    formats = [f for f in formats if f in ("HD", "4K")]
+    return formats or ["HD"]
 
 
 # -- running -------------------------------------------------------------------------
@@ -235,9 +265,13 @@ def fast_config(get_setting, get_template, options, core=None, user=None):
         task_filter = ast.literal_eval(get_setting("default_task_filter") or "[]")
     except (ValueError, SyntaxError):
         task_filter = []
-    template_nk = get_setting("review_template_nk") or None
+    copying = not options.in_place
     return {
         "plate_type": get_setting("exr_plate_published_file_type"),
+        "plate_template": plate_template(get_template, options),
+        "replace_plates": bool(getattr(options, "replace_plates", False)),
+        "start_frame": options.start_frame if copying else None,
+        "copy_workers": get_setting("ingest_copy_workers") or 8,
         "mov_template": get_template("template_plate_path"),
         "default_template": get_setting("default_task_template") or None,
         "task_filter": task_filter,
@@ -248,13 +282,25 @@ def fast_config(get_setting, get_template, options, core=None, user=None):
         "submitting_for": get_setting("review_submitting_for"),
         "artist": (user or {}).get("name"),
         "core": core,
-        "review": {
-            "template_nk": template_nk,
-            "burnins": bool(get_setting("review_burnins")),
-            "ocio_config": get_setting("review_ocio_config"),
-            "read_colorspace": get_setting("review_read_colorspace"),
-            "write_colorspace": get_setting("review_write_colorspace"),
-        },
+        "review": review_settings(get_setting),
+    }
+
+
+def review_settings(get_setting):
+    """The review MOV settings a job carries (see render_review.py)."""
+    return {
+        "template_nk": get_setting("review_template_nk") or None,
+        "burnins": bool(get_setting("review_burnins")),
+        "ocio_config": get_setting("review_ocio_config"),
+        "read_colorspace": get_setting("review_read_colorspace"),
+        "write_colorspace": get_setting("review_write_colorspace"),
+        "slate_nk": get_setting("review_slate_nk") or None,
+        "codec": get_setting("review_codec") or "prores4444",
+        "formats": review_formats(get_setting("review_formats")),
+        "vendor": get_setting("review_vendor") or None,
+        "vendor_logo": get_setting("review_vendor_logo") or "",
+        "media_color": get_setting("review_media_color") or None,
+        "show": get_setting("review_show") or None,
     }
 
 

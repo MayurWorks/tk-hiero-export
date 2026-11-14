@@ -266,63 +266,74 @@ class HieroExport(Application):
 
         # only add the preset if it is not already there - or if a reset to defaults is requested.
         if overwrite or name not in localpresets:
-            # grab all our path templates
-            plate_template = self.get_template("template_plate_path")
-            script_template = self.get_template("template_nuke_script_path")
-            copy_template = self.get_template("template_copy_path")
+            self.install_ingest_preset()
 
-            # call the hook to translate them into hiero paths, using hiero keywords
-            plate_hiero_str = self.execute_hook(
-                "hook_translate_template", template=plate_template, output_type="plate"
-            )
-            self.log_debug("Translated %s --> %s" % (plate_template, plate_hiero_str))
+    def ingest_preset_paths(self):
+        """
+        The (script, plate MOV, plate copy) export paths of the ingest preset,
+        translated from the template_nuke_script_path, template_plate_path and
+        template_copy_path templates into Hiero export strings.
+        """
+        plate_template = self.get_template("template_plate_path")
+        script_template = self.get_template("template_nuke_script_path")
+        copy_template = self.get_template("template_copy_path")
 
-            script_hiero_str = self.execute_hook(
-                "hook_translate_template",
-                template=script_template,
-                output_type="script",
-            )
-            self.log_debug("Translated %s --> %s" % (script_template, script_hiero_str))
+        # call the hook to translate them into hiero paths, using hiero keywords
+        plate_hiero_str = self.execute_hook(
+            "hook_translate_template", template=plate_template, output_type="plate"
+        )
+        self.log_debug("Translated %s --> %s" % (plate_template, plate_hiero_str))
 
-            copy_hiero_str = self.execute_hook("hook_translate_template", template=copy_template, output_type='copy')
-            self.log_debug("Translated %s --> %s" % (copy_template, copy_hiero_str))
+        script_hiero_str = self.execute_hook(
+            "hook_translate_template",
+            template=script_template,
+            output_type="script",
+        )
+        self.log_debug("Translated %s --> %s" % (script_template, script_hiero_str))
 
-            # check so that no unknown keywords exist in the templates after translation
-            self._validate_hiero_export_template(plate_hiero_str)
-            self._validate_hiero_export_template(script_hiero_str)
-            self._validate_hiero_export_template(copy_hiero_str)
+        copy_hiero_str = self.execute_hook("hook_translate_template", template=copy_template, output_type='copy')
+        self.log_debug("Translated %s --> %s" % (copy_template, copy_hiero_str))
 
-            # and set the default properties to be based off of those templates
+        # check so that no unknown keywords exist in the templates after translation
+        self._validate_hiero_export_template(plate_hiero_str)
+        self._validate_hiero_export_template(script_hiero_str)
+        self._validate_hiero_export_template(copy_hiero_str)
+        return script_hiero_str, plate_hiero_str, copy_hiero_str
 
-            # Set the quicktime defaults per our hook
-            file_type, file_options = self.execute_hook(
-                "hook_get_quicktime_settings", for_shotgun=False
-            )
-            properties = {
-                "exportTemplate": (
-                    (
-                        script_hiero_str,
-                        ShotgunNukeShotPreset("", {"readPaths": [copy_hiero_str.replace(os.sep, "/")], "writePaths": []}),
+    def install_ingest_preset(self):
+        """(Re)build the ingest preset from the templates, replacing only it.
+        Returns the new preset."""
+        name = self.get_setting("ingest_preset_name")
+        script_hiero_str, plate_hiero_str, copy_hiero_str = self.ingest_preset_paths()
+
+        # Set the quicktime defaults per our hook
+        file_type, file_options = self.execute_hook(
+            "hook_get_quicktime_settings", for_shotgun=False
+        )
+        properties = {
+            "exportTemplate": (
+                (
+                    script_hiero_str,
+                    ShotgunNukeShotPreset("", {"readPaths": [copy_hiero_str.replace(os.sep, "/")], "writePaths": []}),
+                ),
+                (
+                    plate_hiero_str,
+                    ShotgunTranscodePreset(
+                        "", {"file_type": file_type, file_type: file_options}
                     ),
-                    (
-                        plate_hiero_str,
-                        ShotgunTranscodePreset(
-                            "", {"file_type": file_type, file_type: file_options}
-                        ),
+                ),
+                (
+                    copy_hiero_str,
+                    (ShotgunCopyPlatePreset or FnCopyExporter.CopyPreset)(
+                        "", {}
                     ),
-                    (
-                        copy_hiero_str,
-                        (ShotgunCopyPlatePreset or FnCopyExporter.CopyPreset)(
-                            "", {}
-                        ),
-                    ),
-                )
-            }
-            preset = ShotgunShotProcessorPreset(name, properties)
-            hiero.core.taskRegistry.removeProcessorPreset(name)
-            hiero.core.taskRegistry.addProcessorPreset(name, preset)
-
-
+                ),
+            )
+        }
+        preset = ShotgunShotProcessorPreset(name, properties)
+        hiero.core.taskRegistry.removeProcessorPreset(name)
+        hiero.core.taskRegistry.addProcessorPreset(name, preset)
+        return preset
 
     def _validate_hiero_export_template(self, template_str):
         """

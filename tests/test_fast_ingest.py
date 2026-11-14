@@ -102,6 +102,30 @@ class FakeTemplate(object):
                "STR_sc%(Sequence)s_%(Shot)s_reference_p%(version)03d.mov" % fields
 
 
+class PlateTemplate(object):
+    """Like shot_plate: Projects/Plates/{Sequence}/{Shot}/{Shot}.{SEQ}.exr"""
+    keys = {"Sequence": None, "Shot": None, "SEQ": None}
+
+    def __init__(self, root):
+        self.root = root
+
+    def apply_fields(self, fields):
+        frame = "%04d" if fields["SEQ"] == "FORMAT: %d" else "%04d" % fields["SEQ"]
+        return os.path.join(self.root, "Projects", "Plates", fields["Sequence"], fields["Shot"],
+                            "%s.%s.exr" % (fields["Shot"], frame))
+
+
+class MovTemplate(object):
+    """Like hiero_plate_path: Projects/Plates/{Sequence}/{Shot}/mov/HD/{Shot}.mov"""
+
+    def __init__(self, root):
+        self.root = root
+
+    def apply_fields(self, fields):
+        return os.path.join(self.root, "Projects", "Plates", fields["Sequence"], fields["Shot"],
+                            "mov", "HD", "%s.mov" % fields["Shot"])
+
+
 class FakeTK(object):
     def __init__(self, sg, fail_batch=False, bad=()):
         self.sg, self.folder_calls, self.fail_batch, self.bad = sg, [], fail_batch, set(bad)
@@ -143,7 +167,7 @@ def run(mods, tmp_path, monkeypatch):
         if "BROKEN" in pattern:
             return None
         for row in sg.db["PublishedFile"]:  # like the real one: no duplicates
-            if row["code"] == pattern:
+            if row["code"] == pattern and row["version_number"] == number:
                 return row
         return sg.create("PublishedFile", {"entity": context.entity, "path": {
             "local_path": pattern}, "version_number": number, "code": pattern})
@@ -259,8 +283,7 @@ def test_mov_path_falls_back_when_the_template_cannot_be_filled(mods, tmp_path, 
     assert results[0].ok
     job = mods.job.read_job(results[0].job)
     assert job["mov"] == os.path.join(str(tmp_path / "proj"), "Projects", "Plates", "EP_6",
-                                      "STRM_E6_1450", "p001", "ref",
-                                      "STRM_E6_1450_reference_p001.mov")
+                                      "STRM_E6_1450", "mov", "HD", "STRM_E6_1450.mov")
 
 
 def test_one_bad_shot_folder_does_not_stop_the_rest(mods, tmp_path, run):
@@ -466,3 +489,154 @@ def test_editorial_cut_sets_range_order_and_recuts_existing_shots(mods, tmp_path
     assert items[1]["edit_in"] == 70 and items[1]["timecode_cut_item_in_text"] == "01:00:10:00"
     job = mods.job.read_job(results[0].job)
     assert (job["cut_in"], job["cut_out"]) == (1012, 1080)
+
+
+# -- plates copied into the project ------------------------------------------------------
+def _source(mods, tmp_path, shot, name, first=1001, last=1010, data=b"plate", seq="EP_6"):
+    """Real frame files under tmp_path/incoming, named like a client plate."""
+    folder = tmp_path / "incoming" / shot
+    folder.mkdir(parents=True, exist_ok=True)
+    for f in range(first, last + 1):
+        (folder / ("%s.%04d.exr" % (name, f))).write_bytes(data)
+    seq_obj = types.SimpleNamespace(pattern=str(folder / (name + ".%04d.exr")),
+                                    first=first, last=last, count=last - first + 1, missing=[])
+    it = mods.plan.PlanItem(seq_obj)
+    it.shot_code, it.sequence_code, it.status = shot, seq, mods.plan.NEW_SHOT
+    it.header = {"width": 4448, "height": 3096, "fps": 24.0}
+    return it
+
+
+def _project(tmp_path):
+    root = str(tmp_path / "jobs" / "str")
+    return {"plate_template": PlateTemplate(root), "mov_template": MovTemplate(root)}, root
+
+
+def _plate_folder(root, shot, seq="EP_6"):
+    return os.path.join(root, "Projects", "Plates", seq, shot)
+
+
+def test_plate_is_copied_into_the_project_named_after_the_shot(mods, tmp_path, run):
+    cfg, root = _project(tmp_path)
+    item = _source(mods, tmp_path, "STRM_E3_0214", "A003C012_230712_plate_v002")
+    results, sg, tk = run([item], **cfg)
+    r = results[0]
+    assert r.ok, r.message
+    folder = _plate_folder(root, "STRM_E3_0214")
+    assert sorted(os.listdir(folder)) == ["STRM_E3_0214.%04d.exr" % f for f in range(1001, 1011)] + ["mov"]
+    assert os.path.isfile(item.sequence.pattern % 1001)                    # the source stays
+    dest = os.path.join(folder, "STRM_E3_0214.%04d.exr")
+    assert sg.db["PublishedFile"][0]["path"]["local_path"] == dest
+    version = sg.db["Version"][0]
+    assert version["code"] == "STRM_E3_0214" and version["sg_path_to_frames"] == dest
+    assert version["description"] == "Plate ingest"
+    assert "plate copied to" in r.message and "STRM_E3_0214.####.exr (10 frames" in r.message
+    job = mods.job.read_job(r.job)
+    assert job["plate"] == dest and job["mov"].endswith(os.path.join("mov", "HD", "STRM_E3_0214.mov"))
+
+
+def test_the_same_plate_again_is_not_copied_twice(mods, tmp_path, run):
+    cfg, root = _project(tmp_path)
+    sg = FakeSG()
+    run([_source(mods, tmp_path, "STRM_E3_0214", "clip")], sg=sg, **cfg)
+    results, sg, tk = run([_source(mods, tmp_path, "STRM_E3_0214", "clip")], sg=sg, **cfg)
+    assert results[0].ok and results[0].copied is None
+    assert "plate already in the project" in results[0].message
+    assert len(sg.db["PublishedFile"]) == 1 and len(sg.db["Version"]) == 1
+
+
+def test_a_different_plate_stops_the_shot_unless_replaced(mods, tmp_path, run):
+    cfg, root = _project(tmp_path)
+    sg = FakeSG()
+    first = run([_source(mods, tmp_path, "STRM_E3_0214", "clip", data=b"old")], sg=sg, **cfg)[0][0]
+    assert first.ok
+    new = _source(mods, tmp_path, "STRM_E3_0214", "clip_v2", last=1012, data=b"newer!")
+    results = run([new], sg=sg, **cfg)[0]
+    assert not results[0].ok and results[0].message.startswith("blocked: another plate is already at")
+    folder = _plate_folder(root, "STRM_E3_0214")
+    assert len([f for f in os.listdir(folder) if f.endswith(".exr")]) == 10   # untouched
+
+    results = run([new], sg=sg, replace_plates=True, **cfg)[0]
+    r = results[0]
+    assert r.ok, r.message
+    assert sorted(f for f in os.listdir(folder) if f.endswith(".exr")) == \
+        ["STRM_E3_0214.%04d.exr" % f for f in range(1001, 1013)]
+    assert open(os.path.join(folder, "STRM_E3_0214.1001.exr"), "rb").read() == b"newer!"
+    old = os.listdir(os.path.join(folder, "_old"))
+    assert len(old) == 1 and len(os.listdir(os.path.join(folder, "_old", old[0]))) == 10
+    assert "previous plate moved to" in r.message
+    plates = sorted(sg.db["PublishedFile"], key=lambda p: p["version_number"])
+    assert [p["version_number"] for p in plates] == [1, 2]
+    assert "Replaced" in plates[0]["description"] and old[0] in plates[0]["description"]
+    assert len(sg.db["Version"]) == 1                                       # same Version...
+    version = sg.db["Version"][0]
+    assert version["sg_last_frame"] == 1012 and {"type": "PublishedFile", "id": plates[1]["id"]} \
+        in version["published_files"]
+    assert r.job and mods.job.read_job(r.job)["last"] == 1012               # ...with a new MOV
+
+
+def test_copy_can_renumber_to_a_start_frame(mods, tmp_path, run):
+    cfg, root = _project(tmp_path)
+    item = _source(mods, tmp_path, "STRM_E3_0214", "clip", first=101, last=185)
+    results, sg, tk = run([item], start_frame=1001, handles=8, **cfg)
+    assert results[0].ok, results[0].message
+    names = sorted(n for n in os.listdir(_plate_folder(root, "STRM_E3_0214")) if n.endswith(".exr"))
+    assert names[0] == "STRM_E3_0214.1001.exr" and names[-1] == "STRM_E3_0214.1085.exr"
+    shot = sg.db["Shot"][0]
+    assert (shot["sg_head_in"], shot["sg_cut_in"], shot["sg_cut_out"], shot["sg_tail_out"]) == \
+        (1001, 1009, 1077, 1085)
+    assert sg.db["Version"][0]["sg_first_frame"] == 1001
+
+
+def test_a_failed_copy_leaves_nothing_half_done(mods, tmp_path, run, monkeypatch):
+    cfg, root = _project(tmp_path)
+    real = mods.fast.shutil.copyfile
+
+    def flaky(src, dst):
+        if src.endswith("1005.exr"):
+            raise IOError("No space left on device")
+        return real(src, dst)
+
+    monkeypatch.setattr(mods.fast.shutil, "copyfile", flaky)
+    results, sg, tk = run([_source(mods, tmp_path, "STRM_E3_0214", "clip")], **cfg)
+    assert not results[0].ok and "No space left on device" in results[0].message
+    folder = _plate_folder(root, "STRM_E3_0214")
+    assert os.listdir(folder) == []                                        # no frames, no staging
+    assert not sg.db["PublishedFile"] and not sg.db["Version"]
+
+
+def test_a_plate_already_at_its_project_path_is_published_where_it_is(mods, tmp_path, run):
+    cfg, root = _project(tmp_path)
+    folder = _plate_folder(root, "STRM_E3_0214")
+    os.makedirs(folder)
+    for f in range(1001, 1006):
+        open(os.path.join(folder, "STRM_E3_0214.%04d.exr" % f), "wb").write(b"x")
+    seq = types.SimpleNamespace(pattern=os.path.join(folder, "STRM_E3_0214.%04d.exr"),
+                                first=1001, last=1005, count=5, missing=[])
+    item = mods.plan.PlanItem(seq)
+    item.shot_code, item.sequence_code, item.status = "STRM_E3_0214", "EP_6", mods.plan.NEW_SHOT
+    results, sg, tk = run([item], **cfg)
+    assert results[0].ok and results[0].copied is None
+    assert sorted(os.listdir(folder)) == ["STRM_E3_0214.%04d.exr" % f for f in range(1001, 1006)] + ["mov"]
+
+
+def test_dry_run_says_where_each_plate_goes(mods, tmp_path):
+    cfg, root = _project(tmp_path)
+    item = _source(mods, tmp_path, "STRM_E3_0214", "clip")
+    options = types.SimpleNamespace(handles=None, in_place=False, replace_plates=False, start_frame=None)
+    text = mods.fast.describe(item, options, "this workstation", cfg["plate_template"])
+    assert "plate copied to %s (10 frames)" % os.path.join(
+        _plate_folder(root, "STRM_E3_0214"), "STRM_E3_0214.####.exr") in text
+    folder = _plate_folder(root, "STRM_E3_0214")
+    os.makedirs(folder)
+    open(os.path.join(folder, "STRM_E3_0214.1001.exr"), "wb").write(b"other")
+    assert mods.fast.plate_plan(item, cfg["plate_template"], options)[1] is True       # blocked
+    options.replace_plates = True
+    text, stop = mods.fast.plate_plan(item, cfg["plate_template"], options)
+    assert not stop and "previous plate (1 frames) moved to _old/" in text
+    options.in_place = True
+    assert mods.fast.plate_plan(item, cfg["plate_template"], options)[0] == "plate in place (10 frames)"
+
+
+def test_4k_mov_path_sits_next_to_the_hd_one(mods):
+    assert mods.fast.mov_4k_path("/p/X/mov/HD/X.mov") == "/p/X/mov/4K/X.mov"
+    assert mods.fast.mov_4k_path("/p/X/ref/X.mov") == "/p/X/ref/X_4K.mov"

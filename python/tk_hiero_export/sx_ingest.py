@@ -34,6 +34,7 @@ if HERE not in sys.path:
 
 import cutlist  # noqa: E402
 import fast_ingest  # noqa: E402
+import headless  # noqa: E402
 import ingest_options  # noqa: E402
 import ingest_plan  # noqa: E402
 import ingest_report  # noqa: E402
@@ -66,7 +67,7 @@ class Log(object):
 # -- the ingest ----------------------------------------------------------------------
 def ingest(session, sheet=None, cut=None, plates=(), plate_roots=(), dry_run=False, handles=None,
            status=None, task_template=None, cut_type=None, movs=True, report_dir=None, qc=True,
-           title=None):
+           title=None, in_place=None, replace_plates=False, start_frame=None):
     """One ingest. Returns (exit_code, report_dict, report_html_path)."""
     get = session.get_setting
     sg, project = session.sg, session.project
@@ -101,10 +102,18 @@ def ingest(session, sheet=None, cut=None, plates=(), plate_roots=(), dry_run=Fal
         say("plate QC: %d plate(s) in %.1fs" % (len(items), time.time() - started))
     if not items:
         say("nothing to ingest")
-    options = ingest_options.RunOptions(handles=handles, cut_type=cut_type, dry_run=dry_run, in_place=True)
+    if in_place is None:  # the app setting decides, like the panel's default
+        in_place = get("ingest_copy_plates", True) is False
+    options = ingest_options.RunOptions(handles=handles, cut_type=cut_type, dry_run=dry_run,
+                                        in_place=in_place, fast=True, replace_plates=replace_plates,
+                                        start_frame=start_frame)
+    try:
+        template = service.plate_template(session.get_template, options)
+    except ValueError as exc:
+        raise headless.HeadlessError("cannot copy plates: %s" % exc)
     todo = ingest_plan.Planner.runnable(items)
     roots = list((getattr(session.tk, "roots", None) or {}).values())
-    todo, blocked, warnings = service.blocking_checks(todo, sg, project, options, roots)
+    todo, blocked, warnings = service.blocking_checks(todo, sg, project, options, roots, template)
     for w in warnings:
         say("WARNING: " + w)
     for item in items:
@@ -119,7 +128,7 @@ def ingest(session, sheet=None, cut=None, plates=(), plate_roots=(), dry_run=Fal
     if dry_run:
         where = review_dispatch.Dispatch(service.dispatch_settings(get)).where()[0] or "nowhere"
         for item in todo:
-            item.plan_text = "dry run: " + fast_ingest.describe(item, options, where)
+            item.plan_text = "dry run: " + fast_ingest.describe(item, options, where, template)
             say("%s: %s" % (item.shot_code, item.plan_text))
     elif todo:
         human = session.human_user()
@@ -310,6 +319,11 @@ def build_parser():
         p.add_argument("--task-template")
         p.add_argument("--cut-type")
         p.add_argument("--no-movs", action="store_true", help="make no review MOVs")
+        p.add_argument("--in-place", action="store_true", default=None,
+                       help="publish the plates where they are (default: copy them into the project)")
+        p.add_argument("--replace-plates", action="store_true",
+                       help="move a different plate already in the project to _old/<time>/")
+        p.add_argument("--start-frame", type=int, help="renumber copied plates to start here")
         p.add_argument("--no-qc", action="store_true", help="skip plate QC")
 
     run = sub.add_parser("run", help="ingest now")
@@ -354,14 +368,13 @@ def main(argv=None, connect=None):
         return 1
 
     def default_connect():
-        import headless
-
         return headless.bootstrap(args.project, sg_env=args.sg_env, core=args.core, log=say)
 
     connect = connect or default_connect
     kwargs = dict(plate_roots=args.plate_root, handles=args.handles, status=args.status,
                   task_template=args.task_template, cut_type=args.cut_type,
-                  movs=not args.no_movs, qc=not args.no_qc)
+                  movs=not args.no_movs, qc=not args.no_qc, in_place=args.in_place,
+                  replace_plates=args.replace_plates, start_frame=args.start_frame)
     try:
         if args.command == "watch":
             watch(args.dropbox, connect, args.interval, args.settle, args.once, kwargs)

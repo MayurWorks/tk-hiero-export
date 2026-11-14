@@ -10,7 +10,6 @@
 # This file is UI only: scanning, matching, tagging and running live in
 # ingest_scan / ingest_plan / ingest_options / ingest_timeline / ingest.
 
-import ast
 import os
 import threading
 import time
@@ -359,13 +358,27 @@ class IngestPanel(QtGui.QWidget):
         self._cut_type = QtGui.QComboBox()
         self._cut_type.addItems([PRESET] + self._choices["cut_types"])
         self._set_combo(self._cut_type, p.get("cut_type", ""))
-        self._in_place = QtGui.QCheckBox("Fast ingest (plates in place, MOVs in background)")
-        self._in_place.setToolTip(
-            "Seconds per plate: Shot, cut, handles, status, template, folders, plate, "
-            "Version and Cut are made straight away, the EXRs stay where they are, and "
-            "the review MOVs (slate + plate, HD) render in the background and upload to "
-            "their Versions. Untick for the full Hiero export, which copies the plates.")
-        self._in_place.setChecked(p.get("fast", bool(self._app.get_setting("ingest_fast")), bool))
+        self._fast_box = QtGui.QCheckBox("Fast ingest (MOVs in background)")
+        self._fast_box.setToolTip(
+            "No Hiero export: Shot, cut, handles, status, template, folders, plate copy "
+            "(Plates/<Sequence>/<Shot>/<Shot>.####.exr), plate publish, Version and Cut are "
+            "made by the panel, and the review MOVs (Netflix slate + plate) render in the "
+            "background and upload to their Versions. Untick for the full Hiero export "
+            "(same plate names).")
+        self._fast_box.setChecked(p.get("fast", bool(self._app.get_setting("ingest_fast")), bool))
+        self._keep = QtGui.QCheckBox("Keep plates where they are")
+        self._keep.setToolTip(
+            "Publish the EXRs where they are instead of copying them into the project. "
+            "Only for plates already in their final location (fast ingest).")
+        copy_default = self._app.get_setting("ingest_copy_plates")
+        self._keep.setChecked(p.get("keep_in_place", copy_default is False, bool))
+        self._replace = QtGui.QCheckBox("Replace existing plates")
+        self._replace.setToolTip(
+            "When another plate is already in the project for a shot, move it to "
+            "<plate folder>/_old/<date_time>/ and copy the new one. Off: that shot stops.")
+        self._replace.setChecked(False)  # never remembered: it moves files
+        self._keep.setEnabled(self._fast_box.isChecked())  # in place is a fast-ingest choice
+        self._fast_box.toggled.connect(self._keep.setEnabled)
         self._dry_run = QtGui.QCheckBox("Dry run (preview only)")
         self._dry_run.setChecked(p.get("dry_run", bool(self._app.get_setting("ingest_dry_run")), bool))
         self._auto = QtGui.QCheckBox("Ingest when plates are added")
@@ -375,14 +388,20 @@ class IngestPanel(QtGui.QWidget):
         self._go = QtGui.QPushButton("Ingest")
         self._go.setDefault(True)
         self._go.clicked.connect(self.start)
-        bar = QtGui.QHBoxLayout()
+        plates = QtGui.QHBoxLayout()  # how the plates are ingested
+        for w in (self._fast_box, self._keep, self._replace):
+            plates.addWidget(w)
+        plates.addStretch(1)
+        run = QtGui.QHBoxLayout()  # the run itself
         for w in (self._handles_on, self._handles, self._start_on, self._start,
-                  QtGui.QLabel("Cut type"), self._cut_type, self._in_place, self._dry_run,
-                  self._auto):
-            bar.addWidget(w)
-        bar.addStretch(1)
-        bar.addWidget(clear)
-        bar.addWidget(self._go)
+                  QtGui.QLabel("Cut type"), self._cut_type, self._dry_run, self._auto):
+            run.addWidget(w)
+        run.addStretch(1)
+        run.addWidget(clear)
+        run.addWidget(self._go)
+        bar = QtGui.QVBoxLayout()
+        bar.addLayout(plates)
+        bar.addLayout(run)
         return bar
 
     # -- choices & memory -------------------------------------------------------
@@ -413,7 +432,9 @@ class IngestPanel(QtGui.QWidget):
             start_frame=self._start.value() if self._start_on.isChecked() else None,
             cut_type=self._combo_value(self._cut_type) or None,
             dry_run=self._dry_run.isChecked(),
-            in_place=self._in_place.isChecked(),
+            in_place=self._fast_box.isChecked() and self._keep.isChecked(),
+            fast=self._fast_box.isChecked(),
+            replace_plates=self._replace.isChecked(),
         )
 
     def _remember(self):
@@ -426,7 +447,8 @@ class IngestPanel(QtGui.QWidget):
         p.set("start", self._start.value())
         p.set("cut_type", self._combo_value(self._cut_type))
         p.set("dry_run", self._dry_run.isChecked())
-        p.set("fast", self._in_place.isChecked())
+        p.set("fast", self._fast_box.isChecked())
+        p.set("keep_in_place", self._keep.isChecked())
 
     # -- input ------------------------------------------------------------------
     def dragEnterEvent(self, event):
@@ -774,6 +796,7 @@ class IngestPanel(QtGui.QWidget):
             return
         todo = self._orphan_checks(todo)
         todo = self._in_place_checks(todo, options)
+        todo, move = self._plate_checks(todo, options)
         if not todo:
             self._refresh()
             self._say("nothing ready to ingest (see the Notes column)")
@@ -781,9 +804,12 @@ class IngestPanel(QtGui.QWidget):
         if options.dry_run:
             self._preview(todo, options)
             return
-        if options.in_place:
+        if options.fast:
             self._start_fast(todo, options)
             return
+        for it, destination, frames in move:  # Hiero export: Replace plates
+            folder = fast_ingest.move_aside(destination, frames)
+            self._say("%s: previous plate moved to %s" % (it.shot_code, folder))
 
         self._running = True
         self._go.setEnabled(False)
@@ -820,37 +846,62 @@ class IngestPanel(QtGui.QWidget):
         app = self._app
         import sgtk
 
-        try:
-            task_filter = ast.literal_eval(app.get_setting("default_task_filter", "[]") or "[]")
-        except (ValueError, SyntaxError):
-            task_filter = []
         user = None
         try:
             user = sgtk.util.get_current_user(app.sgtk)
         except Exception:
             pass
-        template_path = app.get_setting("review_template_nk") or ""
         core = os.path.dirname(os.path.dirname(os.path.abspath(sgtk.__file__)))
-        return user, {
-            "plate_type": app.get_setting("exr_plate_published_file_type"),
-            "mov_template": app.get_template("template_plate_path"),
-            "default_template": app.get_setting("default_task_template") or None,
-            "task_filter": task_filter,
-            "handles": options.handles or 0,
-            "create_cut": bool(app.get_setting("ingest_create_cut")),
-            "cut_type": options.cut_type,
-            "scope_field": app.get_setting("review_scope_field") or None,
-            "submitting_for": app.get_setting("review_submitting_for"),
-            "artist": (user or {}).get("name"),
-            "core": core,
-            "review": {
-                "template_nk": template_path or None,
-                "burnins": bool(app.get_setting("review_burnins")),
-                "ocio_config": app.get_setting("review_ocio_config"),
-                "read_colorspace": app.get_setting("review_read_colorspace"),
-                "write_colorspace": app.get_setting("review_write_colorspace"),
-            },
-        }
+        return user, ingest_service.fast_config(app.get_setting, app.get_template, options,
+                                                core, user)
+
+    def _plate_template(self, options):
+        """The plate template copies go to (None in place); raises when unusable."""
+        if options.fast:
+            return ingest_service.plate_template(self._app.get_template, options)
+        return ingest_service.plate_template(self._app.get_template,
+                                             ingest_options.RunOptions(in_place=False))
+
+    def _plate_checks(self, todo, options):
+        """Plates already in the project. Fast ingest: a different plate there
+        stops the shot unless Replace plates. Hiero export (it overwrites and
+        renumbers): any plate there stops the shot unless Replace plates, which
+        moves it aside first; a plate that already is at its project path stops
+        it (the copy would read and write the same files). Returns (runnable,
+        [(item, destination, frames) to move aside])."""
+        if options.in_place:
+            return todo, []
+        try:
+            template = self._plate_template(options)
+        except ValueError as exc:
+            for it in todo:
+                self._results[id(it)] = "blocked: %s" % exc
+            self._say("cannot copy plates: %s" % exc)
+            return [], []
+        runnable, move = [], []
+        for it in todo:
+            if options.fast:
+                text, stop = fast_ingest.plate_plan(it, template, options)
+                if stop:
+                    self._results[id(it)] = "blocked: " + text
+                else:
+                    runnable.append(it)
+                continue
+            destination = fast_ingest.plate_destination(template, it.sequence_code, it.shot_code)
+            source, frames = fast_ingest.frames_on_disk(it.sequence.pattern)
+            there = fast_ingest.frames_on_disk(destination)[1] if destination else []
+            if destination and fast_ingest.plate_state(source, destination, frames)[0] == "source":
+                self._results[id(it)] = ("blocked: the plate already is at %s - use Fast ingest "
+                                         "to publish it" % fast_ingest.display_pattern(destination))
+            elif there and not options.replace_plates:
+                self._results[id(it)] = (
+                    "blocked: another plate is already at %s (%d frames): tick Replace plates"
+                    % (fast_ingest.display_pattern(destination), len(there)))
+            else:
+                runnable.append(it)
+                if there:
+                    move.append((it, destination, there))
+        return runnable, move
 
     def _dispatch_settings(self):
         app = self._app
@@ -925,7 +976,10 @@ class IngestPanel(QtGui.QWidget):
                 def progress(result):
                     self._results[id(result.item)] = ("ok: " if result.ok else "") + result.message
 
-                results = engine.run(todo, progress)
+                def status(result, text):
+                    self._results[id(result.item)] = text
+
+                results = engine.run(todo, progress, status)
                 for r in results:
                     self._results[id(r.item)] = ("ok: " if r.ok else "") + r.message
                     if r.job:
@@ -1043,7 +1097,8 @@ class IngestPanel(QtGui.QWidget):
 
     def _in_place_checks(self, todo, options):
         """In place: drop plates whose frame numbers the export would change,
-        and warn about plates outside project storage. Returns what can run."""
+        and warn about plates outside project storage. Returns what can run.
+        (A copied plate is renumbered while it is copied.)"""
         if not options.in_place:
             return todo
         # fast ingest has no Hiero export: only the panel's own start frame
@@ -1064,13 +1119,22 @@ class IngestPanel(QtGui.QWidget):
     def _preview(self, todo, options):
         for it in self._items:
             self._results.pop(id(it), None)
-        where = None
-        if options.in_place:
+        where, template = None, None
+        if options.fast:
             where = review_dispatch.Dispatch(self._dispatch_settings()).where()[0] \
                 or "nowhere (see settings)"
+        try:
+            template = self._plate_template(options) if not options.in_place else None
+        except ValueError:
+            template = None
         for it in todo:
-            line = fast_ingest.describe(it, options, where) if options.in_place \
-                else ingest_options.describe(it, options)
+            if options.fast:
+                line = fast_ingest.describe(it, options, where, template)
+            else:
+                line = ingest_options.describe(it, options)
+                destination = fast_ingest.plate_destination(template, it.sequence_code, it.shot_code)
+                if destination:
+                    line += "; plate copied to %s" % fast_ingest.display_pattern(destination)
             self._results[id(it)] = "dry run: " + line
         new_shots = sum(1 for i in todo if i.status != ingest_plan.EXISTS)
         new_seqs = len(set(i.sequence_code for i in todo

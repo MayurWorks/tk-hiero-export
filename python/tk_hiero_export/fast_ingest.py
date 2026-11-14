@@ -2,27 +2,34 @@
 #
 # Copyright (c) 2026 SlateX
 #
-# Fast ingest: everything an ingest leaves in ShotGrid, in seconds per plate,
-# with no Hiero export and no copying. For each plate (an ingest_plan.PlanItem
-# whose EXRs already sit where they will stay):
+# Fast ingest: everything an ingest leaves in ShotGrid, without a Hiero
+# export. For each plate (an ingest_plan.PlanItem):
 #
 #   Sequence + Shot     matched or created (batched): cut in/out, head/tail
-#                       from the frames on disk and the handles, status, task
+#                       from the frames and the handles, status, task
 #                       template; an existing Shot's cut is never overwritten
 #   folders             one create_filesystem_structure call for all Shots
-#   plate               "Plate" PublishedFile pointing at the files in place
+#   plate               copied into the project as the plate template says
+#                       (Plates/<Sequence>/<Shot>/<Shot>.####.exr), frames
+#                       in parallel, through a staging folder, sizes checked;
+#                       or, with no plate template, used where it is
+#   publish             "Plate" PublishedFile on the copied (or in place) files
 #   Version             linked to the Shot, the plate and the Shot's task,
 #                       movie path set, "movie has slate" on
 #   review MOV job      a job file next to the MOV; review_dispatch has it
 #                       rendered in the background by render_review.py
-#                       (Netflix-style slate as frame 1, plate in HD with
-#                       burn-ins) and uploaded to the Version
+#                       (Netflix slate as the frame before the plate,
+#                       burn-ins on the plate) and uploaded to the Version
 #   Cut                 one Cut per Sequence with a CutItem per Shot
 #
 # ShotGrid, tk and sgtk are passed in: no Hiero and no Qt in here.
 
+import copy
 import os
+import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 try:
     from . import ingest_plan as plan
@@ -45,6 +52,122 @@ def version_from_path(path):
     name = pp._FRAME_TOKEN.sub("", os.path.basename(path.replace("\\", "/")))
     match = pp._VERSION_TOKEN.search(os.path.splitext(name)[0])
     return int(match.group(0)[2:]) if match else None
+
+
+# -- plates in the project ------------------------------------------------------------
+OLD_FOLDER = "_old"           # replaced plates go to <plate folder>/_old/<stamp>/
+STAGING_PREFIX = ".sx_incoming_"
+
+
+def frames_on_disk(pattern):
+    """(printf pattern, sorted frame numbers) of the sequence at ``pattern``."""
+    printf, padding = pp.to_printf_pattern(pattern)
+    if printf is None:
+        return pattern, []
+    return printf, pp.scan_sequence(printf, padding)[2]
+
+
+def plate_destination(template, sequence_code, shot_code, fields=None):
+    """The printf pattern a plate is copied to (``template`` is the tk plate
+    template, e.g. Plates/{Sequence}/{Shot}/{Shot}.{SEQ}.exr), or None."""
+    if template is None:
+        return None
+    values = dict(fields or {})
+    values.setdefault("Sequence", sequence_code)
+    values.setdefault("Shot", shot_code)
+    values["SEQ"] = "FORMAT: %d"
+    try:
+        return pp.to_printf_pattern(template.apply_fields(values))[0]
+    except Exception:
+        return None
+
+
+def _same_place(a, b):
+    return os.path.realpath(os.path.dirname(a)) == os.path.realpath(os.path.dirname(b)) \
+        and os.path.basename(a) == os.path.basename(b)
+
+
+def plate_state(source, destination, frames, offset=0):
+    """What is at ``destination`` for the plate ``source`` (printf patterns):
+    ("source", []) the plate already is there; ("absent", []) nothing there;
+    ("same", frames) the same frames (numbers and sizes); ("different",
+    frames) another plate, which a copy would mix with."""
+    if offset == 0 and _same_place(source, destination):
+        return "source", []
+    found = frames_on_disk(destination)[1]
+    if not found:
+        return "absent", []
+    if found == [f + offset for f in frames]:
+        try:
+            if all(os.path.getsize(source % f) == os.path.getsize(destination % (f + offset))
+                   for f in frames):
+                return "same", found
+        except OSError:
+            pass
+    return "different", found
+
+
+def move_aside(destination, frames, stamp=None):
+    """Move the plate frames at ``destination`` into <its folder>/_old/<stamp>/.
+    Returns that folder."""
+    stamp = stamp or time.strftime("%Y%m%d_%H%M%S")
+    folder = os.path.join(os.path.dirname(destination), OLD_FOLDER, stamp)
+    os.makedirs(folder, exist_ok=True)
+    for f in frames:
+        path = destination % f
+        os.rename(path, os.path.join(folder, os.path.basename(path)))
+    return folder
+
+
+def copy_frames(source, destination, frames, offset=0, workers=8, progress=None):
+    """Copy ``frames`` of ``source`` to ``destination`` (printf patterns; frame
+    f becomes f + offset). Frames go to a staging folder first and only move
+    into place once every one copied with the right size, so a failed copy
+    never leaves half a plate. Returns the bytes copied; raises on failure."""
+    folder = os.path.dirname(destination)
+    os.makedirs(folder, exist_ok=True)
+    staging = os.path.join(folder, STAGING_PREFIX + "%s_%d" % (time.strftime("%Y%m%d_%H%M%S"), os.getpid()))
+    os.makedirs(staging)
+    done, lock = [0], threading.Lock()
+
+    def one(frame):
+        src = source % frame
+        tmp = os.path.join(staging, os.path.basename(destination % (frame + offset)))
+        shutil.copyfile(src, tmp)
+        size = os.path.getsize(src)
+        if os.path.getsize(tmp) != size:
+            raise IOError("frame %d: copied %d of %d bytes" % (frame, os.path.getsize(tmp), size))
+        with lock:
+            done[0] += 1
+            count = done[0]
+        if progress is not None and (count % 10 == 0 or count == len(frames)):
+            progress(count, len(frames))
+        return size
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, int(workers or 1))) as pool:
+            total = sum(pool.map(one, frames))
+        for frame in frames:
+            name = os.path.basename(destination % (frame + offset))
+            os.replace(os.path.join(staging, name), os.path.join(folder, name))
+        os.rmdir(staging)
+        return total
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _size_text(size):
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return ("%d %s" if unit == "bytes" else "%.1f %s") % (size, unit)
+        size /= 1024.0
+
+
+def display_pattern(pattern):
+    """STRM_E3_0214.%04d.exr -> STRM_E3_0214.####.exr"""
+    printf, padding = pp.to_printf_pattern(pattern)
+    return printf.replace("%%0%dd" % padding, "#" * padding) if printf else pattern
 
 
 def cut_fields(first, last, handles=0):
@@ -94,6 +217,9 @@ class Result(object):
         self.cut = None           # (cut_in, cut_out)
         self.cut_change = None    # (old_in, old_out, new_in, new_out) when re-cut
         self.cut_name = None      # the ShotGrid Cut this plate went into
+        self.plate = None         # the published plate (printf pattern)
+        self.copied = None        # (frames, bytes, seconds) when copied
+        self.replaced = None      # folder the previous plate was moved to
 
     def fail(self, message):
         self.ok, self.message = False, message
@@ -104,6 +230,11 @@ class FastIngest(object):
     """
     One run. ``config`` keys (all optional except plate_type and mov_template):
       plate_type        PublishedFileType code of the plate ("Plate")
+      plate_template    tk template plates are copied to (shot_plate); None
+                        leaves them in place
+      replace_plates    move a different plate already there to _old/<stamp>
+      start_frame       copy the frames renumbered to start here
+      copy_workers      frames copied at once (8)
       mov_template      tk template of the review MOV (hiero_plate_path)
       default_template  TaskTemplate code for new Shots
       task_filter       extra ShotGrid filters picking the Version's Task
@@ -127,6 +258,7 @@ class FastIngest(object):
         self.logger = logger
         self._templates = {}
         self._schema = {}
+        self._status = None
 
     # -- fields the site has ------------------------------------------------------------
     def _known(self, entity_type):
@@ -162,9 +294,11 @@ class FastIngest(object):
             getattr(self.logger, level)(message)
 
     # -- the run ------------------------------------------------------------------
-    def run(self, items, progress=None):
+    def run(self, items, progress=None, status=None):
         """[Result] in the order of ``items``. ``progress(result)`` is called as
-        each plate finishes. Never raises for one bad plate."""
+        each plate finishes, ``status(result, text)`` while one is copied.
+        Never raises for one bad plate."""
+        self._status = status
         results = [Result(i) for i in items]
         started = time.time()
         try:
@@ -227,11 +361,16 @@ class FastIngest(object):
             it = r.item
             item_handles = handles if it.handles is None else it.handles
             editorial = getattr(it, "cut", None)
+            first, last, offset = self._range(it)
             if editorial is not None and editorial.cut_in is not None:
-                cut = editorial_cut_fields(it.sequence.first, it.sequence.last, editorial)
+                if offset:  # the cut moves with the renumbered frames
+                    editorial = copy.copy(editorial)
+                    editorial.cut_in += offset
+                    editorial.cut_out += offset
+                cut = editorial_cut_fields(first, last, editorial)
             else:
                 editorial = None
-                cut = cut_fields(it.sequence.first, it.sequence.last, item_handles)
+                cut = cut_fields(first, last, item_handles)
             shot = shots.get(it.shot_code)
             if shot is None:
                 data = {"project": self.project, "code": it.shot_code,
@@ -295,6 +434,16 @@ class FastIngest(object):
             if r.shot is None or r.shot.get("_pending"):
                 r.shot = shots[r.item.shot_code]
 
+    # -- frame numbers: a copied plate can be renumbered ------------------------------
+    def copying(self):
+        return self.config.get("plate_template") is not None
+
+    def _range(self, item):
+        """(first, last, offset) of the plate as it will be published."""
+        start = self.config.get("start_frame")
+        offset = start - item.sequence.first if self.copying() and start is not None else 0
+        return item.sequence.first + offset, item.sequence.last + offset, offset
+
     @staticmethod
     def _format_fields(item):
         """Plate size and rate for the Shot (read by Nuke's project settings)."""
@@ -357,10 +506,14 @@ class FastIngest(object):
              ["published_file_type.PublishedFileType.code", "is", self.config["plate_type"]]],
             ["version_number", "path"])
 
-    def _plate_version(self, shot, pattern):
-        """(version number, already registered?) for the plate at ``pattern``."""
+    def _plate_version(self, shot, pattern, replaced=False):
+        """(version number, already registered?) for the plate at ``pattern``.
+        A replaced plate gets the next number: its frames are new."""
         wanted = pp.to_printf_pattern(pattern)[0]
         plates = self._plates(shot)
+        numbers = [r.get("version_number") or 0 for r in plates]
+        if replaced:
+            return (max(numbers) + 1 if numbers else 1), False
         for row in plates:
             local = ((row.get("path") or {}).get("local_path") or "").replace("\\", "/")
             if local and pp.to_printf_pattern(local)[0] == wanted:
@@ -368,37 +521,122 @@ class FastIngest(object):
         named = version_from_path(pattern)
         if named:
             return named, False
-        numbers = [r.get("version_number") or 0 for r in plates]
         return (max(numbers) + 1 if numbers else 1), False
+
+    # -- copying the plate into the project ------------------------------------------
+    def _destination(self, context, shot, item):
+        template = self.config.get("plate_template")
+        fields = None
+        try:
+            fields = context.as_template_fields(template)
+        except Exception as exc:
+            self._log("warning", "fast ingest: plate template fields for %s from the folders "
+                                 "failed (%s); using the names" % (item.shot_code, exc))
+        sequence = (shot.get("sg_sequence") or {}).get("name") or item.sequence_code
+        return plate_destination(template, sequence, item.shot_code, fields)
+
+    def _say(self, r, text):
+        r.message = text
+        if self._status is not None:
+            try:
+                self._status(r, text)
+            except Exception:
+                pass
+
+    def _copy_plate(self, r, context):
+        """Put the plate where the plate template says. False (and r failed)
+        when it cannot be."""
+        it = r.item
+        source, frames = frames_on_disk(it.sequence.pattern)
+        if not frames:
+            r.fail("failed: no frames on disk for %s" % it.sequence.pattern)
+            return False
+        destination = self._destination(context, r.shot, it)
+        if destination is None:
+            r.fail("failed: the plate template cannot be filled for %s" % it.shot_code)
+            return False
+        offset = self._range(it)[2]
+        state, there = plate_state(source, destination, frames, offset)
+        r.plate = destination
+        if state in ("source", "same"):
+            return True
+        if state == "different":
+            if not self.config.get("replace_plates"):
+                r.fail("blocked: another plate is already at %s (%d frames) - tick Replace "
+                       "plates to move it to %s/ and copy this one" % (
+                           display_pattern(destination), len(there), OLD_FOLDER))
+                return False
+            r.replaced = move_aside(destination, there)
+            self._log("info", "fast ingest: previous plate of %s moved to %s" % (
+                it.shot_code, r.replaced))
+        started = time.time()
+        self._say(r, "copying plate: 0/%d frames" % len(frames))
+        size = copy_frames(source, destination, frames, offset,
+                           self.config.get("copy_workers") or 8,
+                           lambda n, total: self._say(r, "copying plate: %d/%d frames" % (n, total)))
+        r.copied = (len(frames), size, time.time() - started)
+        self._log("info", "fast ingest: %s copied to %s (%d frames, %s, %.0fs)" % (
+            it.shot_code, destination, len(frames), _size_text(size), r.copied[2]))
+        return True
+
+    def _note_replaced(self, shot, pattern, number, folder):
+        """The previous plate's PublishedFile says where its frames went."""
+        for row in self._plates(shot):
+            local = ((row.get("path") or {}).get("local_path") or "").replace("\\", "/")
+            if row.get("version_number") != number and local and \
+                    pp.to_printf_pattern(local)[0] == pattern:
+                try:
+                    self.sg.update("PublishedFile", row["id"], {
+                        "description": "Replaced %s; its frames were moved to %s" % (
+                            time.strftime("%Y-%m-%d"), folder)})
+                except Exception as exc:
+                    self._log("warning", "PublishedFile %s not annotated: %s" % (row["id"], exc))
 
     def _plate_and_version(self, r, tasks, existing):
         it, shot = r.item, r.shot
-        pattern = it.sequence.pattern
-        number, _ = self._plate_version(shot, pattern)
         context = self.tk.context_from_entity("Shot", shot["id"])
+        if self.copying():
+            if not self._copy_plate(r, context):
+                return r
+            pattern = r.plate
+        else:
+            pattern = r.plate = pp.to_printf_pattern(it.sequence.pattern)[0] or it.sequence.pattern
+        number, _ = self._plate_version(shot, pattern, replaced=bool(r.replaced))
         publish = pp.register_plate_publish(
             self.sgtk, self.tk, self.sg, context, pattern, number,
             self.config["plate_type"], logger=self.logger)
         if not publish:
             return r.fail("failed: plate not registered - missing, empty or no frames (see log)")
+        if r.replaced:
+            self._note_replaced(shot, pp.to_printf_pattern(pattern)[0], number, r.replaced)
 
         mov = self._mov_path(context, shot, it, number)
         code = os.path.splitext(os.path.basename(mov))[0]
-        first, last = it.sequence.first, it.sequence.last
+        first, last = self._range(it)[:2]
+        frames_data = {
+            "sg_path_to_frames": pattern,
+            "sg_first_frame": first,
+            "sg_last_frame": last,
+            "frame_count": last - first + 1,
+            "frame_range": "%d-%d" % (first, last),
+        }
 
         version = existing.get((shot["id"], code))
+        if version is not None and r.replaced:
+            # same Version, new plate: new frames, new MOV
+            try:
+                self.sg.update("Version", version["id"], self._only_known("Version", dict(
+                    frames_data, published_files=[{"type": "PublishedFile", "id": publish["id"]}])))
+            except Exception as exc:
+                self._log("warning", "Version %s not updated for the new plate: %s" % (code, exc))
+            version = dict(version, sg_uploaded_movie=None)
         if version is None:
             data = {
                 "project": self.project,
                 "code": code,
                 "entity": {"type": "Shot", "id": shot["id"]},
-                "description": "Plate ingest (in place)",
-                "sg_path_to_frames": pattern,
+                "description": "Plate ingest" + ("" if self.copying() else " (in place)"),
                 "sg_path_to_movie": mov,
-                "sg_first_frame": first,
-                "sg_last_frame": last,
-                "frame_count": last - first + 1,
-                "frame_range": "%d-%d" % (first, last),
                 "sg_movie_has_slate": True,
                 "published_files": [{"type": "PublishedFile", "id": publish["id"]}],
             }
@@ -407,6 +645,7 @@ class FastIngest(object):
                 data["sg_task"] = {"type": "Task", "id": task["id"]}
             if self.user:
                 data["user"] = self.user
+            data.update(frames_data)
             version = self.sg.create("Version", self._only_known("Version", data))
             try:
                 self.sg.update("PublishedFile", publish["id"],
@@ -418,22 +657,27 @@ class FastIngest(object):
         made = "created" if r.created else "matched"
         if r.cut_change:
             made += " (re-cut %d-%d -> %d-%d)" % r.cut_change
+        plate = self._plate_text(r)
         if version.get("sg_uploaded_movie"):
-            r.ok, r.message = True, "%s Shot, plate p%03d in place, Version has its MOV" % (
-                made, number)
+            r.ok, r.message = True, "%s Shot, %s, Version %s has its MOV" % (made, plate, code)
             return r
 
         review = self.config.get("review") or {}
         header = it.header or {}
         scope_field = self.config.get("scope_field")
         sequence = shot.get("sg_sequence") or {}
+        formats = [f for f in (review.get("formats") or ["HD"])]
         job = review_job.make_job(
             extra=it.slate,
             version_id=version["id"], shot_id=shot["id"], shot=it.shot_code,
             version_code=code, plate=pattern, first=first, last=last,
             cut_in=r.cut[0] if r.cut[0] is not None else first,
             cut_out=r.cut[1] if r.cut[1] is not None else last,
-            mov=mov,
+            mov=mov, mov_4k=mov_4k_path(mov) if "4K" in formats else None,
+            formats=formats, codec=review.get("codec"),
+            vendor=review.get("vendor"), vendor_logo=review.get("vendor_logo"),
+            media_color=review.get("media_color"), slate_nk=review.get("slate_nk"),
+            show=review.get("show") or self.project_name,
             project=self.project_name, sequence=sequence.get("name") or it.sequence_code,
             scope=it.scope or (shot.get(scope_field) if scope_field else None),
             submitting_for=self.config.get("submitting_for"),
@@ -451,9 +695,21 @@ class FastIngest(object):
             core=self.config.get("core"),
         )
         r.job = review_job.write_job(job)
-        r.ok, r.message = True, "%s Shot, plate p%03d in place, Version %s" % (
-            made, number, code)
+        r.ok, r.message = True, "%s Shot, %s, Version %s" % (made, plate, code)
         return r
+
+    def _plate_text(self, r):
+        name = display_pattern(r.plate)
+        if not self.copying():
+            return "plate in place (%s)" % name
+        if r.copied:
+            frames, size, seconds = r.copied
+            text = "plate copied to %s (%d frames, %s, %.0fs)" % (
+                name, frames, _size_text(size), seconds)
+            if r.replaced:
+                text += ", previous plate moved to %s" % r.replaced
+            return text
+        return "plate already in the project (%s)" % name
 
     def _mov_path(self, context, shot, item, number):
         """The review MOV path: the MOV template, or - when the template cannot
@@ -472,8 +728,7 @@ class FastIngest(object):
             os.path.dirname(item.sequence.pattern))
         sequence = (shot.get("sg_sequence") or {}).get("name") or item.sequence_code
         return os.path.join(root, "Projects", "Plates", sequence, item.shot_code,
-                            "p%03d" % number, "ref",
-                            "%s_reference_p%03d.mov" % (item.shot_code, number))
+                            "mov", "HD", "%s.mov" % item.shot_code)
 
     # -- Cuts (best effort) -----------------------------------------------------------------
     def _cuts(self, done):
@@ -542,7 +797,42 @@ class FastIngest(object):
                     seq.get("name") or seq_id, exc))
 
 
-def describe(item, options, where):
+def mov_4k_path(mov):
+    """The 4K MOV next to the HD one: mov/HD/X.mov -> mov/4K/X.mov."""
+    folder, name = os.path.split(mov)
+    if os.path.basename(folder) == "HD":
+        return os.path.join(os.path.dirname(folder), "4K", name)
+    stem, ext = os.path.splitext(mov)
+    return stem + "_4K" + ext
+
+
+def plate_plan(item, template, options):
+    """What a copy would do with ``item``'s plate: (text, blocked?)."""
+    if template is None or getattr(options, "in_place", False):
+        return "plate in place (%d frames)" % item.sequence.count, False
+    destination = plate_destination(template, item.sequence_code, item.shot_code)
+    if destination is None:
+        return "plate copied (the plate template could not be filled here)", False
+    source, frames = frames_on_disk(item.sequence.pattern)
+    start = getattr(options, "start_frame", None)
+    offset = start - item.sequence.first if start is not None else 0
+    state, there = plate_state(source, destination, frames, offset)
+    name = display_pattern(destination)
+    if state == "source":
+        return "plate already at %s" % name, False
+    if state == "same":
+        return "plate already copied to %s" % name, False
+    renumber = (", renumbered from %d" % item.sequence.first) if offset else ""
+    if state == "different":
+        if getattr(options, "replace_plates", False):
+            return "plate copied to %s%s, previous plate (%d frames) moved to %s/" % (
+                name, renumber, len(there), OLD_FOLDER), False
+        return "another plate is already at %s (%d frames): tick Replace plates" % (
+            name, len(there)), True
+    return "plate copied to %s (%d frames%s)" % (name, len(frames), renumber), False
+
+
+def describe(item, options, where, plate_template=None):
     """Dry-run line for a fast ingest."""
     if not item.ok:
         return "skipped: " + item.message
@@ -550,8 +840,8 @@ def describe(item, options, where):
         else "create Shot %s" % item.shot_code
     if item.status == plan.NEW_SHOT_AND_SEQUENCE:
         what += " + Sequence %s" % item.sequence_code
-    what += ", plate in place (%d frames), Version, MOV with slate on %s" % (
-        item.sequence.count, where)
+    what += ", %s, Version, MOV with slate on %s" % (
+        plate_plan(item, plate_template, options)[0], where)
     if item.shot_status:
         what += ", status %s" % item.shot_status
     handles = options.handles if item.handles is None else item.handles

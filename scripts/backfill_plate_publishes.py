@@ -13,8 +13,10 @@ It runs outside Nuke/Hiero using the project's pipeline configuration:
 
     python backfill_plate_publishes.py ... --apply    # really register
 
-Plates ingested before the file-name change live under the template
-"hiero_copy_path_legacy"; the script checks both templates by default.
+Plates are found with the plate template "shot_plate"
+(Plates/<Sequence>/<Shot>/<Shot>.####.exr); plates ingested before November
+2026 live under "hiero_copy_path_legacy" (p<version>/exr/...). The script
+checks both templates by default.
 
 Credentials come from the environment (script user):
     SG_SITE_URL, SG_SCRIPT_NAME, SG_SCRIPT_KEY
@@ -43,7 +45,7 @@ def _load_plate_publish():
 
 
 def backfill(tk, sg, project_name, published_file_type="Plate",
-             template_name="hiero_copy_path", shot_filter=None, dry_run=True,
+             template_name="shot_plate", shot_filter=None, dry_run=True,
              sgtk_module=None, log=print):
     pp = _load_plate_publish()
     project = sg.find_one("Project", [["name", "is", project_name]], ["sg_projectcode"])
@@ -98,7 +100,7 @@ def main():
     ap.add_argument("--shots", nargs="*", help="limit to these shot codes")
     ap.add_argument("--apply", action="store_true", help="really register (default is dry run)")
     ap.add_argument(
-        "--template", nargs="+", default=["hiero_copy_path", "hiero_copy_path_legacy"],
+        "--template", nargs="+", default=["shot_plate", "hiero_copy_path_legacy"],
         help="plate path template(s) to scan (default: current and legacy naming)",
     )
     args = ap.parse_args()

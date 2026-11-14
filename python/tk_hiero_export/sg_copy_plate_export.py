@@ -14,6 +14,8 @@
 
 from hiero.exporters import FnCopyExporter
 
+import os
+
 import sgtk
 
 from .base import ShotgunHieroObjectBase
@@ -132,8 +134,7 @@ class ShotgunCopyPlateExporter(ShotgunHieroObjectBase, FnCopyExporter.CopyExport
                 "frames). See the log for details."
                 % (path, "used in place" if self._in_place else "copied")
             )
-        return "ok", "p%03d%s" % (int(self._tk_version_number),
-                                  " in place" if self._in_place else "")
+        return "ok", "%s%s" % (os.path.basename(path), " in place" if self._in_place else "")
 
 
 class ShotgunCopyPlatePreset(ShotgunHieroObjectBase, FnCopyExporter.CopyPreset):

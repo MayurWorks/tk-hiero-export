@@ -34,7 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.abspath(os.path.join(HERE, "..", "python", "tk_hiero_export"))
 sys.path.insert(0, HERE)
 from exr_fixture import write_sequence  # noqa: E402
-from test_fast_ingest import FakeSG, FakeTK  # noqa: E402
+from test_fast_ingest import FakeSG, FakeTK, MovTemplate, PlateTemplate  # noqa: E402
 
 EDL = """TITLE: EP1_v012
 FCM: NON-DROP FRAME
@@ -72,15 +72,6 @@ class PanelSG(FakeSG):
         return FakeSG.find(self, entity_type, filters, fields)
 
 
-class MovTemplate(object):
-    def __init__(self, root):
-        self.root = root
-
-    def apply_fields(self, fields):
-        return os.path.join(self.root, "%(Sequence)s/%(Shot)s/p%(version)03d/"
-                                       "STR_%(Shot)s_reference_p%(version)03d.mov" % fields)
-
-
 class FakeApp(object):
     def __init__(self, tmp_path, sg=None):
         self.shotgun = sg or PanelSG()
@@ -89,7 +80,9 @@ class FakeApp(object):
         self.sgtk.paths_from_entity = lambda entity_type, entity_id: []
         self.context = types.SimpleNamespace(project={"type": "Project", "id": 93, "name": "storm"})
         self.ingest_session = None
-        self.template = MovTemplate(str(tmp_path / "movs"))
+        self.root = str(tmp_path / "jobs" / "str")
+        self.templates = {"template_plate_path": MovTemplate(self.root),
+                          "template_copy_path": PlateTemplate(self.root)}
         self.logs = []
         self.settings = {
             "ingest_browse_root": str(tmp_path), "ingest_auto_start": False,
@@ -112,7 +105,7 @@ class FakeApp(object):
         return default if value is None else value
 
     def get_template(self, name):
-        return self.template
+        return self.templates.get(name)
 
     def _log(self, msg):
         self.logs.append(msg)
@@ -292,7 +285,7 @@ def test_bulk_status_dry_runs_and_sorting(panel_mod, tmp_path, qapp):
     button(panel, "Apply to selected rows").click()            # nothing highlighted: all ticked
     assert {i.shot_status for i in panel._items} == {"rdy"}
 
-    panel._in_place.setChecked(False)                          # full Hiero export, dry run
+    panel._fast_box.setChecked(False)                          # full Hiero export, dry run
     panel._dry_run.setChecked(True)
     button(panel, "Ingest").click()
     notes = column(panel, panel_mod, panel_mod.C_NOTES)
@@ -300,7 +293,7 @@ def test_bulk_status_dry_runs_and_sorting(panel_mod, tmp_path, qapp):
     assert notes["STRM_E1_9998"].startswith("dry run: match Shot STRM_E1_9998")
     assert not panel._running and MemPrefs.store["status"] == "rdy"
 
-    panel._in_place.setChecked(True)                           # fast ingest, dry run
+    panel._fast_box.setChecked(True)                           # fast ingest, dry run
     button(panel, "Ingest").click()
     notes = column(panel, panel_mod, panel_mod.C_NOTES)
     assert all(n.startswith("dry run: ") for n in notes.values())
@@ -354,6 +347,10 @@ def test_drop_sheet_and_cut_list_then_fast_ingest_end_to_end(panel_mod, tmp_path
     assert made["STRM_E1_0010"]["sg_cut_order"] == 1 and made["STRM_E1_0010"]["description"] == "Remove rig"
     notes = column(panel, panel_mod, panel_mod.C_NOTES)
     assert notes["STRM_E1_0010"].startswith("ok: ") and notes["STRM_E1_0010"].endswith("| MOV queued")
+    assert "plate copied to" in notes["STRM_E1_0020"]
+    folder = os.path.join(app.root, "Projects", "Plates", "EP_1", "STRM_E1_0020")   # source: _bg
+    assert "STRM_E1_0020.1001.exr" in os.listdir(folder)
+    assert all(p["path"]["local_path"].startswith(app.root) for p in sg.db["PublishedFile"])
     assert len(panel_mod.started) == 1
     jobs = [a for a in panel_mod.started[0] if a.endswith(".job.json")]
     assert len(jobs) == 2 and all(os.path.isfile(j) for j in jobs)
@@ -383,7 +380,7 @@ def test_full_hiero_export_path_hands_the_timeline_over(panel_mod, tmp_path, qap
     monkeypatch.setattr(panel_mod.ingest, "run_ingest", lambda app, seqs, items=None, options=None:
                         calls.setdefault("ran", seqs) and calls.setdefault("items", items) and True)
     panel = open_panel(panel_mod, FakeApp(tmp_path))
-    panel._in_place.setChecked(False)
+    panel._fast_box.setChecked(False)
     panel.add_paths([str(plates)])
     wait_qc(qapp, panel)
     assert column(panel, panel_mod, panel_mod.C_MATCH) == {"STRM_E3_0010": "new shot + new sequence"}
@@ -407,3 +404,65 @@ def test_ingest_waits_for_every_qc_run(panel_mod, tmp_path, qapp):
     assert panel._qc_running
     button(panel, "Ingest").click()
     assert "plate QC is still running" in log_text(panel) and not panel._running
+
+
+def test_replace_plates_and_keep_in_place(panel_mod, tmp_path, qapp):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E1_0010")
+    app = FakeApp(tmp_path)
+    folder = os.path.join(app.root, "Projects", "Plates", "EP_1", "STRM_E1_0010")
+    os.makedirs(folder)
+    for f in (1001, 1002):                                     # another plate is there already
+        open(os.path.join(folder, "STRM_E1_0010.%04d.exr" % f), "wb").write(b"other")
+    panel = open_panel(panel_mod, app)
+    assert panel._keep.isEnabled() and not panel._replace.isChecked()
+    panel._fast_box.setChecked(False)
+    assert not panel._keep.isEnabled()                          # in place is a fast-ingest choice
+    panel._fast_box.setChecked(True)
+    panel.add_paths([str(plates)])
+    wait_qc(qapp, panel)
+    panel._dry_run.setChecked(True)
+    button(panel, "Ingest").click()
+    note = column(panel, panel_mod, panel_mod.C_NOTES)["STRM_E1_0010"]
+    assert note.startswith("blocked: another plate is already at") and "Replace plates" in note
+    panel._replace.setChecked(True)
+    button(panel, "Ingest").click()
+    note = column(panel, panel_mod, panel_mod.C_NOTES)["STRM_E1_0010"]
+    assert note.startswith("dry run:") and "previous plate (2 frames) moved to _old/" in note
+    panel._keep.setChecked(True)
+    button(panel, "Ingest").click()
+    assert "plate in place" in column(panel, panel_mod, panel_mod.C_NOTES)["STRM_E1_0010"]
+    panel._keep.setChecked(False)
+    panel._dry_run.setChecked(False)
+    button(panel, "Ingest").click()
+    wait(qapp, lambda: panel._fast["done"])
+    panel._poll_fast()
+    assert len(os.listdir(os.path.join(folder, "_old"))) == 1
+    assert len([f for f in os.listdir(folder) if f.endswith(".exr")]) == 10
+    assert "replace_plates" not in MemPrefs.store                # never remembered
+
+
+def test_hiero_export_path_moves_or_stops_on_plates_already_there(panel_mod, tmp_path, qapp, monkeypatch):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E1_0010")
+    app = FakeApp(tmp_path)
+    folder = os.path.join(app.root, "Projects", "Plates", "EP_1", "STRM_E1_0010")
+    os.makedirs(folder)
+    open(os.path.join(folder, "STRM_E1_0010.1001.exr"), "wb").write(b"other")
+    calls = {}
+    monkeypatch.setattr(panel_mod.ingest_timeline, "build_sequences",
+                        lambda items, log: (calls.setdefault("built", list(items)) and ["seq"], []))
+    monkeypatch.setattr(panel_mod.ingest, "run_ingest",
+                        lambda app, seqs, items=None, options=None: calls.setdefault("ran", seqs) and True)
+    panel = open_panel(panel_mod, app)
+    panel._fast_box.setChecked(False)
+    panel.add_paths([str(plates)])
+    wait_qc(qapp, panel)
+    button(panel, "Ingest").click()
+    assert "ran" not in calls
+    assert column(panel, panel_mod, panel_mod.C_NOTES)["STRM_E1_0010"].startswith(
+        "blocked: another plate is already at")
+    panel._replace.setChecked(True)
+    button(panel, "Ingest").click()
+    assert calls["ran"] == ["seq"]
+    assert os.listdir(folder) == ["_old"] and "previous plate moved to" in log_text(panel)

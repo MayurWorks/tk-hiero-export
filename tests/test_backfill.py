@@ -23,7 +23,7 @@ class FakeTemplate:
 class FakeTk:
     def __init__(self, base):
         self.base = base
-        self.templates = {"hiero_copy_path": FakeTemplate(base)}
+        self.templates = {"shot_plate": FakeTemplate(base)}
 
     def paths_from_template(self, template, fields, skip_keys=None, skip_missing_optional_keys=None):
         return ["%s/p001/exr/S1_plate.1001.exr" % self.base,

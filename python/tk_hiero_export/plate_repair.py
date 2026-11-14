@@ -32,10 +32,12 @@ def plate_versions(tk, template_name, fields):
         template, fields, skip_keys=["version", "SEQ"], skip_missing_optional_keys=True
     )
     versions = {}
+    keys = getattr(template, "keys", None)
+    versioned = keys is None or "version" in keys
     for path in found:
         path = path.replace("\\", "/")
         flds = template.get_fields(path)
-        version = flds.get("version")
+        version = flds.get("version") if versioned else 1  # Plates/<Seq>/<Shot>/<Shot>.####.exr
         if version is None:
             continue
         pattern_fields = dict(flds)

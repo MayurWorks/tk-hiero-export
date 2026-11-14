@@ -40,13 +40,25 @@ configuration:
 
     ingest_fast:
         type: bool
-        description: Start the panel with "Fast ingest" ticked. The plates are used
-                     where they are (no copy, no Hiero export); Sequence, Shot, cut,
-                     handles, status, task template, folders, plate PublishedFile,
-                     Version and Cut are made in seconds, and the review MOVs (slate
-                     frame + plate, HD) render in the background and upload to their
-                     Versions. Only for plates already in their final location.
+        description: Start the panel with "Fast ingest" ticked (no Hiero export).
+                     Sequence, Shot, cut, handles, status, task template, folders,
+                     plate copy, plate PublishedFile, Version and Cut are made by the
+                     panel, and the review MOVs (Netflix slate + plate) render in the
+                     background and upload to their Versions.
         default_value: true
+
+    ingest_copy_plates:
+        type: bool
+        description: Copy every plate into the project, where template_copy_path says
+                     (shot_plate - Plates/<Sequence>/<Shot>/<Shot>.####.exr), and
+                     publish the copy. False starts the panel with "Keep plates where
+                     they are" ticked (publish the files in place, no copy).
+        default_value: true
+
+    ingest_copy_workers:
+        type: int
+        description: Frames copied at once per plate.
+        default_value: 8
 
     review_render_on:
         type: str
@@ -69,14 +81,58 @@ configuration:
                      column is a token - plus __PLATE__ __MOV__ __FIRST__ __LAST__
                      __SLATE_FRAME__ __MID_FRAME__ __FPS__). Its Write node must be named
                      ReviewWrite and write __MOV__ from __SLATE_FRAME__ to __LAST__.
-                     Empty = the built-in Netflix-style slate (recommended)."
+                     It replaces the whole MOV graph. Empty = the studio Netflix slate
+                     and burn-ins (recommended)."
         default_value: ""
 
     review_burnins:
         type: bool
-        description: Burn shot, version, submitting-for, show, date and frame number
-                     into the plate frames of the review MOV.
+        description: The studio burn-ins on the plate frames of the review MOV - logo,
+                     vendor, version name and date along the top, submission note,
+                     timecode and frame number along the bottom.
         default_value: true
+
+    review_slate_nk:
+        type: str
+        description: The slate group pasted into every review MOV - a .nk holding one
+                     Group named SX_NETFLIX_SLATE with the Netflix VFX Template Slate's
+                     f_* fields. Empty = resources/review/netflix_slate.nk (the studio's
+                     own Netflix slate).
+        default_value: ""
+
+    review_codec:
+        type: str
+        description: Review MOV codec - prores4444 (Apple ProRes 4444 12-bit, as the
+                     studio slate script writes), prores422hq, or h264 (much smaller
+                     uploads).
+        default_value: prores4444
+
+    review_formats:
+        type: str
+        description: Review MOVs to write, comma separated - HD (1920x1080, uploaded to
+                     the Version) and/or 4K (3840x2160, written next to it in mov/4K/).
+        default_value: HD
+
+    review_vendor:
+        type: str
+        description: Vendor on the slate and the burn-ins (a shot-sheet Vendor column wins).
+        default_value: Open Slate
+
+    review_vendor_logo:
+        type: str
+        description: Logo on the slate and the burn-ins (PNG). Empty or missing = no logo.
+        default_value: /jobs/SlateX/Library/OS_LOGO/OS_3d_00000.png
+
+    review_media_color:
+        type: str
+        description: The slate's Media Color field.
+        default_value: Rec709
+
+    review_show:
+        type: str
+        description: The slate's Show field (a shot-sheet Show column wins). Empty = the
+                     ShotGrid project name.
+        default_value: ""
 
     review_ocio_config:
         type: str

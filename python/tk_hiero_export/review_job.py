@@ -13,6 +13,7 @@
 import datetime
 import json
 import os
+import re
 
 REQUIRED = ("version_id", "shot_id", "shot", "version_code", "plate", "first", "last",
             "cut_in", "cut_out", "mov")
@@ -40,11 +41,14 @@ def slate_fields(job, extra=None):
                                          job.get("write_colorspace")) if x),
     }
     fields.update(facts)
+    episode = re.search(r"(?:^|_)EP?_?0*(\d+)$", job.get("sequence") or "", re.IGNORECASE)
     defaults = {
-        "SHOW": job.get("project"), "SEQUENCE": job.get("sequence"),
+        "SHOW": job.get("show") or job.get("project"), "SEQUENCE": job.get("sequence"),
+        "EPISODE": episode.group(1) if episode else None,
         "SCOPE": job.get("scope"), "SUBMITTING_FOR": job.get("submitting_for"),
         "ARTIST": job.get("artist"), "DATE": datetime.date.today().isoformat(),
-        "STATUS": job.get("status"),
+        "STATUS": job.get("status"), "VENDOR": job.get("vendor"),
+        "MEDIA_COLOR": job.get("media_color"),
     }
     for key, value in defaults.items():
         if not fields.get(key) and value:
@@ -57,7 +61,8 @@ def make_job(extra=None, **fields):
     first, last, cut_in, cut_out, mov. Optional: project, sequence, scope,
     submitting_for, artist, handles, width, height, fps, ocio_config,
     read_colorspace, write_colorspace, status, thumbnail, template_nk, core,
-    burnins. ``extra``: shot-sheet columns for the slate."""
+    burnins, mov_4k, formats, codec, vendor, vendor_logo, media_color,
+    slate_nk, show. ``extra``: shot-sheet columns for the slate."""
     missing = [k for k in REQUIRED if fields.get(k) is None]
     if missing:
         raise ValueError("review job is missing %s" % ", ".join(missing))

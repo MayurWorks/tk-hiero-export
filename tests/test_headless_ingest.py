@@ -15,7 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.abspath(os.path.join(HERE, "..", "python", "tk_hiero_export"))
 sys.path.insert(0, HERE)
 from exr_fixture import write_sequence  # noqa: E402
-from test_fast_ingest import FakeSG, FakeTK, FakeTemplate  # noqa: E402
+from test_fast_ingest import FakeSG, FakeTK, FakeTemplate, MovTemplate, PlateTemplate  # noqa: E402
 
 EDL = """TITLE: EP1_v012
 FCM: NON-DROP FRAME
@@ -56,8 +56,9 @@ def cli(monkeypatch):
 
 
 class Session(object):
-    def __init__(self, sg):
+    def __init__(self, sg, root):
         self.sg = sg
+        self.root = str(root)
         self.tk = FakeTK(sg)
         self.tk.roots = {}
         self.project = {"type": "Project", "id": 93, "name": "storm"}
@@ -83,7 +84,8 @@ class Session(object):
         return default if value is None else value
 
     def get_template(self, name):
-        return FakeTemplate()
+        return {"template_copy_path": PlateTemplate(self.root),
+                "template_plate_path": MovTemplate(self.root)}.get(name, FakeTemplate())
 
     def human_user(self):
         return {"type": "HumanUser", "id": 88, "name": "Open Slate"}
@@ -124,7 +126,7 @@ def test_run_sheet_plus_edl_with_qc_cut_and_report(cli, tmp_path):
     edl.write_text(EDL)
     sg = FakeSG()
     sg.db["Sequence"] = []
-    session = Session(sg)
+    session = Session(sg, tmp_path / "jobs")
     report = tmp_path / "report"
     code = cli.main(["run", "--project", "storm", "--sheet", sheet, "--cut", str(edl),
                      "--plate-root", str(plates), "--report", str(report), "--handles", "4"],
@@ -150,13 +152,33 @@ def test_run_sheet_plus_edl_with_qc_cut_and_report(cli, tmp_path):
     assert len(cli.started) == 1 and len([a for a in cli.started[0] if a.endswith(".job.json")]) == 2
     html = open(report / "ingest_report.html").read()
     assert "In the cut, but no plate here" in html and "cut short" in html
+    # plates copied into the project under the shot's own name (the source was STRM_E1_0020_bg)
+    folder = tmp_path / "jobs" / "Projects" / "Plates" / "EP_1" / "STRM_E1_0020"
+    assert sorted(p.name for p in folder.glob("*.exr"))[:2] == ["STRM_E1_0020.1001.exr",
+                                                               "STRM_E1_0020.1002.exr"]
+    assert sorted(p["path"]["local_path"] for p in sg.db["PublishedFile"]) == [
+        str(tmp_path / "jobs" / "Projects" / "Plates" / "EP_1" / s / (s + ".%04d.exr"))
+        for s in ("STRM_E1_0010", "STRM_E1_0020")]
+
+
+def test_in_place_publishes_the_plates_where_they_are(cli, tmp_path):
+    plates = tmp_path / "plates"
+    _plates(plates)
+    sg = FakeSG()
+    session = Session(sg, tmp_path / "jobs")
+    code = cli.main(["run", "--project", "storm", "--plates", str(plates / "EP_1" / "STRM_E1_0020"),
+                     "--in-place", "--report", str(tmp_path / "r")], connect=lambda: session)
+    assert code == 0
+    assert sg.db["PublishedFile"][0]["path"]["local_path"] == \
+        str(plates / "EP_1" / "STRM_E1_0020" / "STRM_E1_0020_bg.%04d.exr")
+    assert not list((tmp_path / "jobs").rglob("*.exr"))                      # nothing copied
 
 
 def test_dry_run_changes_nothing(cli, tmp_path):
     plates = tmp_path / "plates"
     _plates(plates)
     sg = FakeSG()
-    session = Session(sg)
+    session = Session(sg, tmp_path / "jobs")
     code = cli.main(["run", "--project", "storm", "--plates", str(plates / "EP_1" / "STRM_E1_0010"),
                      "--dry-run", "--report", str(tmp_path / "r")], connect=lambda: session)
     assert code == 0 and sg.db["Shot"] == [] and cli.started == []
@@ -184,7 +206,7 @@ def test_watch_once_files_jobs_with_reports(cli, tmp_path):
     sessions = []
 
     def connect():
-        sessions.append(Session(sg))
+        sessions.append(Session(sg, tmp_path / "jobs"))
         return sessions[-1]
 
     code = cli.main(["watch", str(drop), "--project", "storm", "--once", "--settle", "5"],
