@@ -419,7 +419,7 @@ def test_selftest_renders_colour_bars_without_shotgrid(rr, tmp_path, capsys):
     nuke = FakeNuke()
     assert rr.main(["--selftest", str(tmp_path)], nuke=nuke) == 0
     out = capsys.readouterr().out
-    assert "SELFTEST OK" in out and "netflix slate" in out
+    assert "SELFTEST OK" in out and "bytes, netflix slate)" in out
     assert nuke.toNode("PlateRead").cls == "ColorBars"
     assert nuke.toNode("SX_NETFLIX_SLATE")["f_shot_types"].value() == "2D comp"
 

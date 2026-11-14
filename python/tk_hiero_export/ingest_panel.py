@@ -258,8 +258,10 @@ class IngestPanel(QtGui.QWidget):
                                       env=review_dispatch.review_worker.clean_env())
                 lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
                 ok = [line for line in lines if "SELFTEST OK" in line]
-                say.append(ok[-1] if ok else "Test MOV render FAILED (exit %s):\n%s" % (
-                    proc.returncode, "\n".join(lines[-12:])))
+                warned = [line for line in lines if "SELFTEST warning" in line]
+                say.append("\n".join([ok[-1]] + warned) if ok else
+                           "Test MOV render FAILED (exit %s):\n%s" % (
+                               proc.returncode, "\n".join(lines[-12:])))
                 app.log_info("SX review self-test output:\n%s" % (proc.stdout or ""))
             except Exception as exc:
                 say.append("Test MOV render could not start Nuke: %s" % exc)

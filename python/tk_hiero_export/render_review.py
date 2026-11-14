@@ -726,6 +726,7 @@ def render(nuke, job, synthetic=False):
             builder.warnings.append("script not saved: %s" % exc)
     for warning in builder.warnings:
         log("warning: %s" % warning)
+    job["slate_used"] = builder.slate_used
     first, last = job["first"] - 1, job["last"]
     files = [w["file"].value() for w in movies]
     log("rendering %s frames %d-%d (slate %d, %s slate)" % (
@@ -836,8 +837,9 @@ def main(argv, nuke=None):
         except Exception:
             log("SELFTEST FAILED\n%s" % traceback.format_exc())
             return 1
-        log("SELFTEST OK %s (%d bytes)%s" % (mov, os.path.getsize(mov),
-                                             ", %d warning(s)" % len(warnings) if warnings else ""))
+        log("SELFTEST OK %s (%d bytes, %s slate)%s" % (
+            mov, os.path.getsize(mov), job.get("slate_used"),
+            ", %d warning(s)" % len(warnings) if warnings else ""))
         for warning in warnings:
             log("SELFTEST warning: %s" % warning)
         return 0
