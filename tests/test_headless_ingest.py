@@ -341,3 +341,29 @@ def test_info_defaults_without_pyyaml_match_pyyaml():
     for key, value in full.items():
         if not isinstance(value, (list, dict)):
             assert mini[key] == value, key
+
+
+def test_old_configuration_still_gets_shot_named_plates(cli, tmp_path):
+    """tk-hiero-export deployed before the configuration: template_copy_path
+    and template_plate_path still name the p<version> templates. Plates go to
+    shot_plate anyway, the MOV to mov/HD/<Shot>.mov under the project."""
+    class Old(object):
+        keys = {"Sequence": None, "Shot": None, "version": None, "SEQ": None}
+
+        def apply_fields(self, fields):
+            raise KeyError("version")
+
+    plates = tmp_path / "plates"
+    _plates(plates)
+    sg = FakeSG()
+    session = Session(sg, tmp_path / "jobs")
+    session.get_template = lambda name: Old()
+    session.tk.templates = {"shot_plate": PlateTemplate(str(tmp_path / "jobs"))}
+    session.tk.project_path = str(tmp_path / "jobs")
+    code = cli.main(["run", "--project", "storm", "--plates", str(plates / "EP_1" / "STRM_E1_0020"),
+                     "--report", str(tmp_path / "r")], connect=lambda: session)
+    assert code == 0
+    folder = tmp_path / "jobs" / "Projects" / "Plates" / "EP_1" / "STRM_E1_0020"
+    assert (folder / "STRM_E1_0020.1001.exr").is_file()
+    assert sg.db["Version"][0]["code"] == "STRM_E1_0020"
+    assert sg.db["Version"][0]["sg_path_to_movie"] == str(folder / "mov" / "HD" / "STRM_E1_0020.mov")

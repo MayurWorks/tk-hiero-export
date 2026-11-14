@@ -107,8 +107,9 @@ def ingest(session, sheet=None, cut=None, plates=(), plate_roots=(), dry_run=Fal
     options = ingest_options.RunOptions(handles=handles, cut_type=cut_type, dry_run=dry_run,
                                         in_place=in_place, fast=True, replace_plates=replace_plates,
                                         start_frame=start_frame)
+    tk_templates = getattr(session.tk, "templates", None)
     try:
-        template = service.plate_template(session.get_template, options)
+        template = service.plate_template(session.get_template, options, tk_templates)
     except ValueError as exc:
         raise headless.HeadlessError("cannot copy plates: %s" % exc)
     todo = ingest_plan.Planner.runnable(items)
@@ -132,7 +133,8 @@ def ingest(session, sheet=None, cut=None, plates=(), plate_roots=(), dry_run=Fal
             say("%s: %s" % (item.shot_code, item.plan_text))
     elif todo:
         human = session.human_user()
-        config = service.fast_config(get, session.get_template, options, session.core, human)
+        config = service.fast_config(get, session.get_template, options, session.core, human,
+                                     tk_templates)
         config["fps"] = expect.get("fps") or get("ingest_edit_fps") or 24
         results = service.run_fast(todo, sg, session.tk, session.sgtk, project, config, human, Log(),
                                    progress=lambda r: say("%s %s: %s" % (

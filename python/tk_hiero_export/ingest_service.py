@@ -238,19 +238,38 @@ def blocking_checks(items, sg, project, options, roots=(), plate_template=None):
     return runnable, blocked, warnings
 
 
-def plate_template(get_template, options):
+def _versioned(template):
+    """True for the pre-November-2026 layouts (p<version> folders)."""
+    return "version" in (getattr(template, "keys", None) or {})
+
+
+def plate_template(get_template, options, templates=None):
     """The tk template plates are copied to, None when they stay in place.
-    Raises when copying but template_copy_path gives no template."""
+    Raises when copying but template_copy_path gives no template. A
+    configuration that still names the old p<version> plate template gets
+    shot_plate (<Shot>.####.exr) from ``templates`` (tk.templates) instead."""
     if options.in_place:
         return None
     try:
         template = get_template("template_copy_path")
     except Exception as exc:
         raise ValueError("the plate template (template_copy_path) is not usable: %s" % exc)
+    if (template is None or _versioned(template)) and templates is not None:
+        template = templates.get("shot_plate") or template
     if template is None:
         raise ValueError("template_copy_path names no template, so plates cannot be copied "
                          "into the project (or tick Keep plates where they are)")
     return template
+
+
+def mov_template(get_template):
+    """The review MOV template; None (the mov/HD/<Shot>.mov layout under the
+    project) when the configuration still names the old p<version> one."""
+    try:
+        template = get_template("template_plate_path")
+    except Exception:
+        return None
+    return None if template is None or _versioned(template) else template
 
 
 def review_formats(text):
@@ -260,7 +279,7 @@ def review_formats(text):
 
 
 # -- running -------------------------------------------------------------------------
-def fast_config(get_setting, get_template, options, core=None, user=None):
+def fast_config(get_setting, get_template, options, core=None, user=None, templates=None):
     try:
         task_filter = ast.literal_eval(get_setting("default_task_filter") or "[]")
     except (ValueError, SyntaxError):
@@ -268,11 +287,11 @@ def fast_config(get_setting, get_template, options, core=None, user=None):
     copying = not options.in_place
     return {
         "plate_type": get_setting("exr_plate_published_file_type"),
-        "plate_template": plate_template(get_template, options),
+        "plate_template": plate_template(get_template, options, templates),
         "replace_plates": bool(getattr(options, "replace_plates", False)),
         "start_frame": options.start_frame if copying else None,
         "copy_workers": get_setting("ingest_copy_workers") or 8,
-        "mov_template": get_template("template_plate_path"),
+        "mov_template": mov_template(get_template),
         "default_template": get_setting("default_task_template") or None,
         "task_filter": task_filter,
         "handles": options.handles or 0,

@@ -853,12 +853,17 @@ class IngestPanel(QtGui.QWidget):
             pass
         core = os.path.dirname(os.path.dirname(os.path.abspath(sgtk.__file__)))
         return user, ingest_service.fast_config(app.get_setting, app.get_template, options,
-                                                core, user)
+                                                core, user, self._tk_templates())
+
+    def _tk_templates(self):
+        return getattr(self._app.sgtk, "templates", None)
 
     def _plate_template(self, options):
         """The plate template copies go to (None in place); raises when unusable."""
         if options.fast:
-            return ingest_service.plate_template(self._app.get_template, options)
+            return ingest_service.plate_template(self._app.get_template, options,
+                                                 self._tk_templates())
+        # the Hiero export copies to what template_copy_path says, nothing else
         return ingest_service.plate_template(self._app.get_template,
                                              ingest_options.RunOptions(in_place=False))
 
