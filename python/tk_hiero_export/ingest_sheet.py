@@ -14,9 +14,12 @@
 #   Status, Task Template, Handles
 #   Cut In, Cut Out, Cut Order   the editorial range (else from a cut list or
 #                                the handles)
-#   anything else               becomes a slate token: "Vendor" -> __VENDOR__,
-#                               "Episode" -> __EPISODE__, "Lens Info" ->
-#                               __LENS_INFO__
+#   Episode, Scene, Shot Types, Shot Description, Submission Note (or
+#   Notes), Vendor, Show, Media Color
+#                               the Netflix slate's fields of the same name
+#   anything else               an optional field on the slate ("Lens Info:
+#                               35mm"), and a __TOKEN__ for a studio .nk
+#                               ("Lens Info" -> __LENS_INFO__)
 #
 # .xlsx is read with the standard library (first sheet, no openpyxl needed).
 # Pure Python: no Hiero, no Qt, no ShotGrid.

@@ -509,16 +509,18 @@ configuration:
     # paths
     template_plate_path:
         type: template
-        description: "A reference to a template which specifies the directory to
-                     publish shot plates to.  The translate template hook must
+        description: "The plate's review MOV (hiero_plate_path:
+                     Plates/<Sequence>/<Shot>/mov/HD/<Shot>.mov); its file name is
+                     the Version name. The translate template hook must
                      understand how to translate this to Hiero keywords."
         required_fields: []
         optional_fields: "*"
 
     template_copy_path:
         type: template
-        description: "A reference to a template which specifies the directory to
-                     publish shot plates to.  The translate template hook must
+        description: "Where plates are copied and published (shot_plate:
+                     Plates/<Sequence>/<Shot>/<Shot>.####.exr), by the fast ingest
+                     and by the Hiero export. The translate template hook must
                      understand how to translate this to Hiero keywords."
         required_fields: []
         optional_fields: "*"

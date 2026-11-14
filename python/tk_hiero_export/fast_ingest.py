@@ -525,15 +525,21 @@ class FastIngest(object):
 
     # -- copying the plate into the project ------------------------------------------
     def _destination(self, context, shot, item):
+        """The plate's path: the template filled with the Sequence and Shot
+        codes (the Plates branch is made by this copy, not by Toolkit's
+        folder creation, so the path cache does not know it); the
+        context's fields only when the template wants more than that."""
         template = self.config.get("plate_template")
-        fields = None
-        try:
-            fields = context.as_template_fields(template)
-        except Exception as exc:
-            self._log("warning", "fast ingest: plate template fields for %s from the folders "
-                                 "failed (%s); using the names" % (item.shot_code, exc))
         sequence = (shot.get("sg_sequence") or {}).get("name") or item.sequence_code
-        return plate_destination(template, sequence, item.shot_code, fields)
+        destination = plate_destination(template, sequence, item.shot_code)
+        if destination is None:
+            try:
+                destination = plate_destination(template, sequence, item.shot_code,
+                                                context.as_template_fields(template))
+            except Exception as exc:
+                self._log("warning", "fast ingest: plate template for %s not filled: %s"
+                          % (item.shot_code, exc))
+        return destination
 
     def _say(self, r, text):
         r.message = text
@@ -717,9 +723,15 @@ class FastIngest(object):
         project's Plates folder."""
         template = self.config.get("mov_template")
         if template is not None:
+            sequence = (shot.get("sg_sequence") or {}).get("name") or item.sequence_code
+            names = {"Sequence": sequence, "Shot": item.shot_code, "version": number}
+            try:
+                return template.apply_fields(names)
+            except Exception:
+                pass
             try:
                 fields = context.as_template_fields(template)
-                fields["version"] = number
+                fields.update((k, v) for k, v in names.items() if k not in fields)
                 return template.apply_fields(fields)
             except Exception as exc:
                 self._log("warning", "fast ingest: MOV template not usable for %s (%s); "
