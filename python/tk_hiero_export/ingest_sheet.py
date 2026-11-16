@@ -16,7 +16,10 @@
 #   Sequence                    EP_1 (default: worked out from the shot name). A
 #                               loose spelling (EP3, ep_3, 3) is read as the
 #                               existing / name-derived Sequence (EP_3).
-#   Scope of Work               also written to the Shot (review_scope_field)
+#   Scope of Work               also written to the Shot (review_scope_field,
+#                               sg_scope_of_work) and the slate's VFX Scope of Work
+#   Description                 the Shot's own Description and the slate's Shot
+#   (Shot Description)          Description; never mixed with the scope
 #   Submitting For              e.g. "WIP", "Final", "Tech check"
 #   Status, Task Template, Handles
 #   Cut In, Cut Out, Cut Order   the editorial range (else from a cut list or
@@ -45,8 +48,9 @@ ALIASES = {
     "shot": ("shot", "shotname", "shotcode", "shotid", "vfxshot", "shotno", "shotnumber"),
     "plate": ("plate", "platepath", "path", "source", "sourcepath", "folder", "platefolder"),
     "sequence": ("sequence", "seq", "sequencename", "sequencecode", "seqname", "seqcode"),
-    "scope": ("scope", "scopeofwork", "scopeofworks", "sow", "description", "shotdescription",
+    "scope": ("scope", "scopeofwork", "scopeofworks", "sow", "vfxscopeofwork",
               "vfxdescription", "workdescription", "vfxwork", "vfxscope", "work"),
+    "description": ("description", "shotdescription", "shotdesc"),
     "submitting_for": ("submittingfor", "submitfor", "submission", "submissiontype"),
     "status": ("status", "shotstatus"),
     "task_template": ("tasktemplate", "template"),
@@ -238,6 +242,8 @@ def row_details(row, columns):
             slate[token_name(header)] = value
     if fields.get("scope"):
         slate["SCOPE"] = fields["scope"]
+    if fields.get("description"):
+        slate["SHOT_DESCRIPTION"] = fields["description"]
     if fields.get("submitting_for"):
         slate["SUBMITTING_FOR"] = fields["submitting_for"]
     return fields, slate

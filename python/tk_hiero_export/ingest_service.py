@@ -145,6 +145,7 @@ def items_from_sheet(path, planner, known=(), bulk_status=None, bulk_template=No
         item.task_template = f.get("task_template") or bulk_template
         item.handles = ingest_sheet.parse_handles(f.get("handles"))
         item.scope = f.get("scope") or None
+        item.description = f.get("description") or None
         item.slate = dict(row.slate)
         item.source = "sheet row %d" % row.number
         if f.get("handles") and item.handles is None:

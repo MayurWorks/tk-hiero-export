@@ -41,6 +41,7 @@ except ImportError:  # unit tests load the files directly
     import review_job
 
 STATUS_FIELD = "sg_status_list"
+DESCRIPTION_FIELD = "description"
 SHOT_FIELDS = ["code", "sg_sequence", "sg_cut_in", "sg_cut_out", "sg_head_in", "sg_tail_out",
                STATUS_FIELD, "sg_format_width", "sg_format_height", "sg_frame_rate", "sg_cut_order"]
 # always on every entity: never filtered out
@@ -347,9 +348,21 @@ class FastIngest(object):
     def _shots(self, results):
         handles = self.config.get("handles") or 0
         scope_field = self.config.get("scope_field")
-        fields = self._known_fields("Shot", SHOT_FIELDS + ([scope_field] if scope_field else []))
+        fields = self._known_fields("Shot", SHOT_FIELDS + [DESCRIPTION_FIELD] +
+                                    ([scope_field] if scope_field else []))
+        self.scope_lost = None
         if scope_field and scope_field not in fields:
+            # never silent: the sheet's scope would only reach the slate
+            self.scope_lost = scope_field
+            if any(r.item.scope for r in results):
+                self._log("warning", "Scope of Work NOT saved to ShotGrid: Shot has no field %s. "
+                          "Run nfa-shotgrid-project-creator/ensure_schema.py (or fix "
+                          "review_scope_field), then ingest the sheet again." % scope_field)
             scope_field = None
+        # the sheet's Description goes to the Shot's own field, unless that
+        # field is where the scope goes (review_scope_field: description)
+        desc_field = DESCRIPTION_FIELD if (DESCRIPTION_FIELD in fields and
+                                           scope_field != DESCRIPTION_FIELD) else None
         sequences = self._sequences(set(r.item.sequence_code for r in results))
         codes = sorted(set(r.item.shot_code for r in results))
         found = self.sg.find("Shot", [["project", "is", self.project],
@@ -384,6 +397,8 @@ class FastIngest(object):
                     data[STATUS_FIELD] = it.shot_status
                 if it.scope and scope_field:
                     data[scope_field] = it.scope
+                if getattr(it, "description", None) and desc_field:
+                    data[desc_field] = it.description
                 data.update(self._format_fields(it))
                 data = self._only_known("Shot", data)
                 shots[it.shot_code] = dict(data, id=None, _pending=True)
@@ -414,6 +429,10 @@ class FastIngest(object):
             if it.scope and scope_field and shot.get(scope_field) != it.scope:
                 update[scope_field] = it.scope  # the sheet is the latest word
                 shot[scope_field] = it.scope
+            description = getattr(it, "description", None)
+            if description and desc_field and shot.get(desc_field) != description:
+                update[desc_field] = description  # a blank cell never clears it
+                shot[desc_field] = description
             for key, value in self._format_fields(it).items():
                 if not shot.get(key):
                     update[key] = value
@@ -664,8 +683,11 @@ class FastIngest(object):
         if r.cut_change:
             made += " (re-cut %d-%d -> %d-%d)" % r.cut_change
         plate = self._plate_text(r)
+        lost = ""
+        if it.scope and getattr(self, "scope_lost", None):
+            lost = " - Scope of Work NOT saved (Shot has no field %s)" % self.scope_lost
         if version.get("sg_uploaded_movie"):
-            r.ok, r.message = True, "%s Shot, %s, Version %s has its MOV" % (made, plate, code)
+            r.ok, r.message = True, "%s Shot, %s, Version %s has its MOV%s" % (made, plate, code, lost)
             return r
 
         review = self.config.get("review") or {}
@@ -673,8 +695,12 @@ class FastIngest(object):
         scope_field = self.config.get("scope_field")
         sequence = shot.get("sg_sequence") or {}
         formats = [f for f in (review.get("formats") or ["HD"])]
+        slate = dict(it.slate or {})
+        if not slate.get("SHOT_DESCRIPTION") and shot.get(DESCRIPTION_FIELD) and \
+                scope_field != DESCRIPTION_FIELD:
+            slate["SHOT_DESCRIPTION"] = shot[DESCRIPTION_FIELD]  # production's text from ShotGrid
         job = review_job.make_job(
-            extra=it.slate,
+            extra=slate,
             version_id=version["id"], shot_id=shot["id"], shot=it.shot_code,
             version_code=code, plate=pattern, first=first, last=last,
             cut_in=r.cut[0] if r.cut[0] is not None else first,
@@ -701,7 +727,7 @@ class FastIngest(object):
             core=self.config.get("core"),
         )
         r.job = review_job.write_job(job)
-        r.ok, r.message = True, "%s Shot, %s, Version %s" % (made, plate, code)
+        r.ok, r.message = True, "%s Shot, %s, Version %s%s" % (made, plate, code, lost)
         return r
 
     def _plate_text(self, r):

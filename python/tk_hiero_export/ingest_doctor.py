@@ -13,7 +13,8 @@ touched; the slate self-test MOV goes to a temporary folder that is deleted.
   paths      the plate and review MOV paths for one real Shot,
              resolved by Toolkit from that configuration.
   settings   the tk-hiero-export settings the configuration gives the ingest,
-             and that the files they name (slate .nk, vendor logo) exist.
+             that the files they name (slate .nk, vendor logo) exist, and that
+             the Shot field for Scope of Work (review_scope_field) exists.
   preset     the Hiero ingest preset saved under ~/.nuke/Processors: current, or
              stale (Hiero rebuilds a stale one from the templates at the next
              ingest and logs "rebuilding it from the templates").
@@ -190,6 +191,28 @@ def check_settings(report, session):
     slate = get("review_slate_nk") or os.path.join(APP_ROOT, "resources", "review", "netflix_slate.nk")
     if not os.path.isfile(slate):
         report.add(FAIL, "settings", "Netflix slate %s missing: MOVs get the built-in slate" % slate)
+    check_scope_field(report, session)
+
+
+def check_scope_field(report, session):
+    """The Shot field a sheet's Scope of Work goes to must exist, or the
+    scope reaches the slate only."""
+    field = session.get_setting("review_scope_field")
+    if not field:
+        report.add(INFO, "settings", "review_scope_field is empty: Scope of Work goes on the slate only")
+        return
+    try:
+        schema = session.sg.schema_field_read("Shot")
+    except Exception as exc:
+        report.add(WARN, "settings", "Shot fields not read (%s); %s not checked" % (exc, field))
+        return
+    if field in schema:
+        name = ((schema[field].get("name") or {}).get("value")) or field
+        report.add(OK, "settings", "Scope of Work -> Shot.%s ('%s')%s" % (
+            field, name, "; Description and Notes left alone" if field != "description" else ""))
+    else:
+        report.add(FAIL, "settings", "Shot has no field %s: Scope of Work would not be saved. Run "
+                   "nfa-shotgrid-project-creator/ensure_schema.py, or set review_scope_field" % field)
 
 
 # -- Hiero preset -------------------------------------------------------------------------------

@@ -87,8 +87,10 @@ Four columns are enough (template: `resources/shot_sheet_minimal.csv`; every col
 | --- | --- |
 | **Sequence** | `EP_3`. `EP3`, `ep_3`, `3` and an empty cell all become `EP_3`: the Shot's existing Sequence, else the one its name gives (`STRM_E3_*` → `EP_3`). A new episode follows the existing spelling (`EP3` next to `EP_1` → `EP_3`). Each conversion is noted on the row. |
 | **Shot** | `STRM_E3_0214`. The plate is renamed to it, whatever the source files are called (camera names are fine). |
-| **Scope of Work** | Written to the Shot (`review_scope_field`) and the slate's VFX Scope Of Work. |
+| **Scope of Work** | Written to the Shot's own **Scope of Work** field (`sg_scope_of_work`, set by `review_scope_field`) and the slate's VFX Scope Of Work. The field is created by nfa-shotgrid-project-creator (`ensure_schema.py`). If it's missing, every row with a scope says "Scope of Work NOT saved", and `sx-ingest doctor` fails. |
 | **Plate path** | Any header containing path / exr / plate / folder / location / source. The value can be the plate's folder, any one frame, `X.####.exr`, `X.%04d.exr`, a Nuke Read's text (`X.####.exr 1001-1100`), `X.[1001-1100].exr` or a quoted path. |
+
+Optional **Description** (or **Shot Description**) goes to the Shot's own Description and the slate's Shot Description. An empty cell never clears what production typed in ShotGrid, and the slate then uses ShotGrid's Description. Notes are never touched.
 
 The columns the ingest reads (Shot, plate path, Sequence, Status, Handles, Cut…) never print on the slate as extra fields. A plate's source path never reaches a client slate. Any other column does print, as an optional slate field (`Lens: 35mm`).
 

@@ -151,8 +151,12 @@ configuration:
 
     review_scope_field:
         type: str
-        description: Shot field shown as "Scope of work" on the slate. Empty = none.
-        default_value: description
+        description: >-
+            Shot field a shot sheet's Scope of Work is written to, and read back for
+            the slate's "VFX Scope of Work". A sheet's Description column goes to the
+            Shot's own description. Empty = the scope goes on the slate only. A field
+            the site lacks is reported on every row that has a scope.
+        default_value: sg_scope_of_work
 
     review_submitting_for:
         type: str

@@ -107,8 +107,13 @@ class FakeTK(object):
 
 
 class FakeSG(object):
-    def __init__(self, shots=(SHOT,)):
+    def __init__(self, shots=(SHOT,), shot_fields=("code", "description", "sg_scope_of_work")):
         self.shots = list(shots)
+        self.shot_fields = shot_fields
+
+    def schema_field_read(self, entity_type):
+        names = {"sg_scope_of_work": "Scope of Work", "description": "Description"}
+        return dict((f, {"name": {"value": names.get(f, f)}}) for f in self.shot_fields)
 
     def find_one(self, entity_type, filters, fields=None, **kw):
         if entity_type == "Step":
@@ -393,3 +398,19 @@ def test_hook_path_forms(doc, tmp_path):
     session = Session(tk, settings={"hook_translate_template": "{config}/sx/translate.py"})
     assert doc.hook_path(session) == str(tmp_path / "hooks" / "sx" / "translate.py")
     assert os.path.isfile(app_hook)
+
+
+def test_scope_field_present_missing_and_empty(doc):
+    report = doc.Report(lambda m: None)
+    doc.check_scope_field(report, Session(FakeTK({}), settings={"review_scope_field": "sg_scope_of_work"}))
+    assert report.lines[0][0] == "OK" and "Shot.sg_scope_of_work ('Scope of Work')" in report.lines[0][2]
+    assert "Description and Notes left alone" in report.lines[0][2]
+
+    report = doc.Report(lambda m: None)
+    doc.check_scope_field(report, Session(FakeTK({}), FakeSG(shot_fields=("code", "description")),
+                                          settings={"review_scope_field": "sg_scope_of_work"}))
+    assert report.lines[0][0] == "FAIL" and "ensure_schema.py" in report.lines[0][2]
+
+    report = doc.Report(lambda m: None)
+    doc.check_scope_field(report, Session(FakeTK({}), settings={"review_scope_field": ""}))
+    assert report.lines[0][0] == "INFO"

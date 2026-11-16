@@ -45,6 +45,7 @@ class PlanItem(object):
         self.task_template = None       # TaskTemplate code, None = app default
         self.handles = None             # frames of handle (shot sheet), None = run-wide
         self.scope = None               # scope of work (shot sheet) -> Shot + slate
+        self.description = None         # shot description (shot sheet) -> Shot.description
         self.slate = {}                 # extra slate tokens (shot sheet columns)
         self.sheet_errors = []          # shot sheet values ShotGrid would refuse
         self.qc = None                  # plate_qc.QcResult
