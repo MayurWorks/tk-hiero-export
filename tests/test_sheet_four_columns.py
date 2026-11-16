@@ -177,3 +177,24 @@ def test_four_column_sheet_ingests_into_ep_3(cli, tmp_path, xlsx):  # noqa: F811
     assert "Sequence 'EP3' from the sheet read as EP_3" in notes["STRM_E3_0215"]
     assert "Sequence '3' from the sheet read as EP_3" in notes["STRM_E3_0216"]
     assert "read as" not in notes["STRM_E3_0214"] + notes["STRM_E3_0217"]
+
+
+# -- a plate column picked by its header must hold paths --------------------------------------------
+@pytest.mark.parametrize("headers, row, plate", [
+    (["Shot", "Shoot Location", "Director", "EXR Path"],
+     {"Shoot Location": "Rooftop", "Director": "J. Smith", "EXR Path": "/in/a"}, "EXR Path"),
+    (["Shot", "Location", "Folder"], {"Location": "Mumbai", "Folder": "/in/x"}, "Folder"),
+    (["Shot", "Source Folder", "Plate Location"], {"Source Folder": "/a", "Plate Location": "/b"}, "Plate Location"),
+    (["Shot", "Directory"], {"Directory": "/in/x"}, "Directory"),
+    (["Shot", "Shoot Location"], {"Shoot Location": "Rooftop"}, None),
+    (["Shot", "Director"], {"Director": "/odd/but/a/path"}, None),
+])
+def test_plate_column_ranking_and_values(headers, row, plate):
+    assert sheet_mod.map_columns(headers, [row]).get("plate") == plate
+
+
+def test_sheet_without_a_path_column_says_so(tmp_path):
+    sheet = tmp_path / "s.csv"
+    sheet.write_text("Shot,Shoot Location\nSTRM_E3_0214,Rooftop\n")
+    with pytest.raises(ValueError, match="needs a Plate column"):
+        sheet_mod.load(str(sheet), lambda *a, **k: [])

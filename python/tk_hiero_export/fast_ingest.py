@@ -696,6 +696,11 @@ class FastIngest(object):
         sequence = shot.get("sg_sequence") or {}
         formats = [f for f in (review.get("formats") or ["HD"])]
         slate = dict(it.slate or {})
+        # the item's scope is the latest word (an artist may have edited the
+        # panel's Scope cell after loading the sheet)
+        slate.pop("SCOPE", None)
+        if it.scope:
+            slate["SCOPE"] = it.scope
         if not slate.get("SHOT_DESCRIPTION") and shot.get(DESCRIPTION_FIELD) and \
                 scope_field != DESCRIPTION_FIELD:
             slate["SHOT_DESCRIPTION"] = shot[DESCRIPTION_FIELD]  # production's text from ShotGrid

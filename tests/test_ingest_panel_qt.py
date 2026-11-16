@@ -466,3 +466,64 @@ def test_hiero_export_path_moves_or_stops_on_plates_already_there(panel_mod, tmp
     button(panel, "Ingest").click()
     assert calls["ran"] == ["seq"]
     assert os.listdir(folder) == ["_old"] and "previous plate moved to" in log_text(panel)
+
+
+def _row_of_shot(panel, mod, shot):
+    for row in range(panel._table.rowCount()):
+        cell = panel._table.item(row, mod.C_SHOT)
+        if cell is not None and cell.text() == shot:
+            return row
+    raise AssertionError("no row for %s" % shot)
+
+
+def test_typed_sequence_is_conformed_like_a_sheet(panel_mod, tmp_path, qapp):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E3_0214")
+    panel = open_panel(panel_mod, FakeApp(tmp_path))
+    panel.add_paths([str(plates)])
+    wait_qc(qapp, panel)
+    row = _row_of_shot(panel, panel_mod, "STRM_E3_0214")
+    panel._table.item(row, panel_mod.C_SEQ).setText("ep3")      # an artist types a loose spelling
+    qapp.processEvents()
+    assert panel._items[0].sequence_code == "EP_3"
+
+
+def test_edited_scope_reaches_the_slate_and_off_fast_warning(panel_mod, tmp_path, qapp, monkeypatch):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E1_0010")
+    sheet = tmp_path / "shots.csv"
+    with open(str(sheet), "w", newline="") as handle:
+        w = csv.writer(handle)
+        w.writerow(["Shot", "EXR Path", "Scope of Work", "Shoot Location"])
+        w.writerow(["STRM_E1_0010", str(plates / "EP_1" / "STRM_E1_0010"), "Remove rig", "Rooftop"])
+    app = FakeApp(tmp_path)
+    panel = open_panel(panel_mod, app)
+    mime = QtCore.QMimeData()
+    mime.setUrls([QtCore.QUrl.fromLocalFile(str(sheet))])
+    panel.dropEvent(types.SimpleNamespace(mimeData=lambda: mime))
+    wait_qc(qapp, panel)
+    assert column(panel, panel_mod, panel_mod.C_SHOT) == {"STRM_E1_0010": "STRM_E1_0010"} or \
+        list(column(panel, panel_mod, panel_mod.C_SHOT)) == ["STRM_E1_0010"]
+    row = _row_of_shot(panel, panel_mod, "STRM_E1_0010")
+    panel._table.item(row, panel_mod.C_SCOPE).setText("Remove rig and wires")   # artist corrects it
+    qapp.processEvents()
+
+    # Fast off: the Hiero export does not write the scope -> said, not silent
+    monkeypatch.setattr(panel_mod.ingest_timeline, "build_sequences", lambda items, log: (["seq"], []))
+    monkeypatch.setattr(panel_mod.ingest, "run_ingest", lambda *a, **k: True)
+    panel._fast_box.setChecked(False)
+    button(panel, "Ingest").click()
+    assert "the Scope of Work / Description of 1 shot(s) (STRM_E1_0010) are NOT written" in log_text(panel)
+    panel._running = False
+    panel._go.setEnabled(True)
+
+    panel._fast_box.setChecked(True)                           # fast: ShotGrid and slate agree
+    button(panel, "Ingest").click()
+    wait(qapp, lambda: panel._fast["done"])
+    panel._poll_fast()
+    shot = app.shotgun.db["Shot"][0]
+    assert shot["description"] == "Remove rig and wires"       # this FakeApp keeps review_scope_field: description
+    job = [a for a in panel_mod.started[-1] if a.endswith(".job.json")][0]
+    slate = panel_mod.review_job.read_job(job)["slate"]
+    assert slate["SCOPE"] == "Remove rig and wires"
+    assert slate["SHOOT_LOCATION"] == "Rooftop"                # a slate extra, not the plate column

@@ -187,13 +187,22 @@ def _first_sheet(book, names):
 
 
 # -- meaning -------------------------------------------------------------------------
-# a header holding one of these words is the plate column, when no header is
-# exactly a plate name ("EXR Path", "Shot EXR Path", "Image Sequence Path")
-PLATE_WORDS = ("path", "exr", "plate", "folder", "location", "source", "dir")
+# a header holding one of these words can be the plate column, when no header
+# is exactly a plate name ("EXR Path", "Shot EXR Path", "Image Sequence Path").
+# Strongest word first: "EXR Path" beats "Source Folder" beats "Shoot Location".
+PLATE_WORDS = ("exr", "plate", "path", "folder", "dir", "source", "location")
 
 
-def map_columns(headers):
-    """{canonical key: header} for the headers that mean something to the ingest."""
+def _looks_like_path(value):
+    value = (value or "").strip().strip("\"'")
+    return bool(value) and ("/" in value or "\\" in value or value.lower().endswith(".exr"))
+
+
+def map_columns(headers, rows=None):
+    """{canonical key: header} for the headers that mean something to the
+    ingest. With ``rows`` (dicts header -> text), a plate column picked by a
+    word in its header must hold paths: "Shoot Location: Rooftop" or
+    "Director: J. Smith" is never taken for the plate path."""
     found = {}
     for header in headers:
         key = normalise(header)
@@ -202,10 +211,23 @@ def map_columns(headers):
                 found[canonical] = header
     if "plate" not in found:
         taken = set(found.values())
-        for header in headers:
-            if header not in taken and any(w in normalise(header) for w in PLATE_WORDS):
-                found["plate"] = header
-                break
+        best = None
+        for index, header in enumerate(headers):
+            key = normalise(header)
+            words = [i for i, w in enumerate(PLATE_WORDS) if w in key]
+            if header in taken or not words:
+                continue
+            if key.startswith("dir") and not key.startswith("directory"):
+                continue  # Director, Direction
+            if rows is not None:
+                values = [r.get(header, "") for r in rows if (r.get(header) or "").strip()]
+                if not values or sum(map(_looks_like_path, values)) * 2 < len(values):
+                    continue  # mostly not paths
+            rank = (min(words), index)
+            if best is None or rank < best[0]:
+                best = (rank, header)
+        if best:
+            found["plate"] = best[1]
     return found
 
 
@@ -289,7 +311,7 @@ def load(path, find_sequences):
     lines for rows that cannot be used (missing Shot / Plate, no sequence).
     """
     headers, raw = read_sheet(path)
-    columns = map_columns(headers)
+    columns = map_columns(headers, [row for _number, row in raw])
     missing = [k for k in ("shot", "plate") if k not in columns]
     if missing:
         raise ValueError("the sheet needs a %s column (found: %s)" % (

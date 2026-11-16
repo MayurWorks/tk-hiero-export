@@ -752,7 +752,12 @@ class IngestPanel(QtGui.QWidget):
         if c == C_SHOT:
             self._planner.evaluate(it, shot_code=cell.text())
         elif c == C_SEQ:
-            self._planner.evaluate(it, sequence_code=cell.text())
+            # typed like a sheet: EP3 / ep_3 / 3 -> EP_3, never a new spelling
+            shot = it.shot_code
+            guessed = (self._planner.shots.get(shot) or {}).get("sequence") or \
+                self._planner.sequence_for_shot(shot) or it.sequence_code
+            sequence, _note = self._planner.conform_sequence(cell.text(), shot, guessed)
+            self._planner.evaluate(it, sequence_code=sequence or "")
         else:
             return
         self._planner.evaluate_all(self._items)
@@ -809,6 +814,13 @@ class IngestPanel(QtGui.QWidget):
         if options.fast:
             self._start_fast(todo, options)
             return
+        # the Hiero export applies Status and Task Template (as tags) but not
+        # these two: say so, never drop them silently
+        lost = [it.shot_code for it in todo if it.scope or getattr(it, "description", None)]
+        if lost:
+            self._say("Fast ingest is off: the Scope of Work / Description of %d shot(s) (%s) are "
+                      "NOT written to ShotGrid by the Hiero export. Tick Fast ingest to apply them."
+                      % (len(lost), ", ".join(lost[:5]) + (", ..." if len(lost) > 5 else "")))
         for it, destination, frames in move:  # Hiero export: Replace plates
             folder = fast_ingest.move_aside(destination, frames)
             self._say("%s: previous plate moved to %s" % (it.shot_code, folder))
