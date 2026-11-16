@@ -7,8 +7,15 @@
 # case, spaces / dashes / underscores ignored:
 #
 #   Shot             required   STRM_E1_0010
-#   Plate            required   folder, one frame, or a %04d / #### pattern
-#   Sequence                    EP_1 (default: worked out from the shot name)
+#   Plate            required   folder, one frame, or a %04d / #### pattern; also a
+#                               Nuke Read's text ("X.####.exr 1001-1100"), a
+#                               bracketed range (X.[1001-1100].exr) or a quoted path.
+#                               Any header with path / exr / plate / folder /
+#                               location / source in it counts ("EXR Path",
+#                               "Image Sequence Path", "Plate Location").
+#   Sequence                    EP_1 (default: worked out from the shot name). A
+#                               loose spelling (EP3, ep_3, 3) is read as the
+#                               existing / name-derived Sequence (EP_3).
 #   Scope of Work               also written to the Shot (review_scope_field)
 #   Submitting For              e.g. "WIP", "Final", "Tech check"
 #   Status, Task Template, Handles
@@ -19,7 +26,9 @@
 #                               the Netflix slate's fields of the same name
 #   anything else               an optional field on the slate ("Lens Info:
 #                               35mm"), and a __TOKEN__ for a studio .nk
-#                               ("Lens Info" -> __LENS_INFO__)
+#                               ("Lens Info" -> __LENS_INFO__). The columns
+#                               above never go on the slate as extras (a
+#                               plate's source path is never printed).
 #
 # .xlsx is read with the standard library (first sheet, no openpyxl needed).
 # Pure Python: no Hiero, no Qt, no ShotGrid.
@@ -33,11 +42,11 @@ from xml.etree import ElementTree
 
 # canonical key -> accepted column names (normalised)
 ALIASES = {
-    "shot": ("shot", "shotname", "shotcode", "shotid"),
+    "shot": ("shot", "shotname", "shotcode", "shotid", "vfxshot", "shotno", "shotnumber"),
     "plate": ("plate", "platepath", "path", "source", "sourcepath", "folder", "platefolder"),
-    "sequence": ("sequence", "seq", "sequencename"),
-    "scope": ("scope", "scopeofwork", "sow", "description", "shotdescription",
-              "vfxdescription", "workdescription"),
+    "sequence": ("sequence", "seq", "sequencename", "sequencecode", "seqname", "seqcode"),
+    "scope": ("scope", "scopeofwork", "scopeofworks", "sow", "description", "shotdescription",
+              "vfxdescription", "workdescription", "vfxwork", "vfxscope", "work"),
     "submitting_for": ("submittingfor", "submitfor", "submission", "submissiontype"),
     "status": ("status", "shotstatus"),
     "task_template": ("tasktemplate", "template"),
@@ -174,6 +183,11 @@ def _first_sheet(book, names):
 
 
 # -- meaning -------------------------------------------------------------------------
+# a header holding one of these words is the plate column, when no header is
+# exactly a plate name ("EXR Path", "Shot EXR Path", "Image Sequence Path")
+PLATE_WORDS = ("path", "exr", "plate", "folder", "location", "source", "dir")
+
+
 def map_columns(headers):
     """{canonical key: header} for the headers that mean something to the ingest."""
     found = {}
@@ -182,16 +196,46 @@ def map_columns(headers):
         for canonical, names in ALIASES.items():
             if key in names and canonical not in found:
                 found[canonical] = header
+    if "plate" not in found:
+        taken = set(found.values())
+        for header in headers:
+            if header not in taken and any(w in normalise(header) for w in PLATE_WORDS):
+                found["plate"] = header
+                break
     return found
+
+
+_RANGE_SUFFIX = re.compile(r"\s+-?\d+\s*-\s*-?\d+\s*$")       # "X.####.exr 1001-1100"
+_BRACKETS = re.compile(r"\[(\d+)\s*-\s*\d+\]")                  # "X.[1001-1100].exr"
+
+
+def clean_plate_path(text):
+    """A plate path as people paste it into a sheet -> one find_sequences
+    understands: quotes, file:// and a Nuke Read's frame range removed, a
+    bracketed range turned into ####."""
+    path = (text or "").strip()
+    while len(path) > 1 and path[0] == path[-1] and path[0] in "\"'":
+        path = path[1:-1].strip()
+    if path.lower().startswith("file://"):
+        path = path[7:]
+    if not os.path.exists(path):
+        path = _RANGE_SUFFIX.sub("", path)
+        path = _BRACKETS.sub(lambda m: "#" * max(len(m.group(1)), 1), path)
+    return path
 
 
 def row_details(row, columns):
     """(fields, slate): the canonical fields of one row, and every column as a
     slate token (TOKEN_NAME -> text)."""
     fields = dict((k, row.get(h, "").strip()) for k, h in columns.items())
+    # the columns the ingest itself reads are not slate extras: the plate's
+    # source path must never print on a client slate, and Shot / Sequence /
+    # frames come from ShotGrid and the files (the Sequence as conformed)
+    used = set(columns.values())
     slate = {}
     for header, value in row.items():
-        slate[token_name(header)] = value
+        if header not in used:
+            slate[token_name(header)] = value
     if fields.get("scope"):
         slate["SCOPE"] = fields["scope"]
     if fields.get("submitting_for"):
@@ -251,7 +295,7 @@ def load(path, find_sequences):
         if not fields.get("shot") or not fields.get("plate"):
             problems.append("row %d: no %s" % (number, "Shot" if not fields.get("shot") else "Plate"))
             continue
-        plate = os.path.expanduser(fields["plate"])
+        plate = os.path.expanduser(clean_plate_path(fields["plate"]))
         sequences, _skipped = find_sequences([plate])
         item.sequence, item.error = pick_sequence(sequences, fields["shot"])
         if item.sequence is None:

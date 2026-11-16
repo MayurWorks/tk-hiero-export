@@ -127,6 +127,69 @@ class Planner(object):
         self.evaluate_all(items)
         return items
 
+    # -- a Sequence typed in a shot sheet ---------------------------------------
+    def sequence_for_shot(self, shot_code):
+        """The Sequence a shot name gives by itself (learned prefixes, then the
+        naming rules), or None. No folder: a client's folder names are not
+        Sequences."""
+        if not shot_code:
+            return None
+        guess = naming_mod.derive(shot_code, "", self.rules, self.strip_suffix, self.learned)
+        return guess.sequence if guess.source in ("learned", "rule") else None
+
+    @staticmethod
+    def _loose(code):
+        """(letters, number) of a Sequence code, any case / separator / zero
+        padding: EP_3, EP3, ep_03, "Ep 3" -> ("ep", 3); "3" -> ("", 3)."""
+        text = re.sub(r"[^a-z0-9]", "", (code or "").lower())
+        match = re.match(r"^([a-z]*)0*(\d+)$", text)
+        return (match.group(1), int(match.group(2))) if match else (text, None)
+
+    def conform_sequence(self, typed, shot_code=None, guessed=None):
+        """The Sequence code to use for a sheet's ``typed`` value, and a note
+        when it was read differently or disagrees with the shot name. A loose
+        spelling (EP3, ep_3, 03, E3) becomes the Shot's own Sequence, an
+        existing Sequence or the one the shot name gives; a new number in an
+        existing family is written like the family (EP3 next to EP_1 -> EP_3).
+        So a sheet never creates a second spelling of a Sequence (and a second
+        plate folder)."""
+        typed = (typed or "").strip()
+        if not typed:
+            return None, None
+        own = (self.shots.get(shot_code) or {}).get("sequence") if shot_code else None
+        candidates = [c for c in [own, guessed] + sorted(self.known_sequences) if c]
+        letters, number = self._loose(typed)
+        code = typed if typed in candidates else None
+        if code is None:
+            for cand in candidates:
+                c_letters, c_number = self._loose(cand)
+                if number is None or c_number is None:
+                    same = (letters, number) == (c_letters, c_number)
+                else:  # same number; typed letters, if any, start the code's (E3 -> EP_3)
+                    same = number == c_number and c_letters.startswith(letters) and (
+                        bool(letters) or cand in (own, guessed))
+                if same:
+                    code = cand
+                    break
+        if code is None and number is not None and letters:
+            for cand in candidates:  # same family, new number: EP_<n> written like EP_1
+                match = re.match(r"^(.*?)(\d+)$", cand)
+                if match and self._loose(cand)[0] == letters:
+                    digits = match.group(2)
+                    code = match.group(1) + (str(number).zfill(len(digits)) if digits.startswith("0")
+                                             else str(number))
+                    break
+        notes = []
+        if code is None:
+            code = typed
+        elif code != typed:
+            notes.append("Sequence '%s' from the sheet read as %s" % (typed, code))
+        g_number = self._loose(guessed)[1] if guessed else None
+        if guessed and code != guessed and g_number is not None and self._loose(code)[1] != g_number:
+            notes.append("the shot name suggests %s" % guessed if notes else
+                         "Sequence %s; the shot name suggests %s" % (code, guessed))
+        return code, "; ".join(notes) or None
+
     # -- evaluating ----------------------------------------------------------
 
     def evaluate(self, item, shot_code=None, sequence_code=None):

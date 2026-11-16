@@ -131,7 +131,16 @@ def items_from_sheet(path, planner, known=(), bulk_status=None, bulk_template=No
     items = planner.build([r.sequence for r in rows])
     for item, row in zip(items, rows):
         f = row.fields
-        planner.evaluate(item, shot_code=f["shot"], sequence_code=f.get("sequence") or None)
+        shot = f["shot"].strip()
+        # the Sequence the sheet's Shot belongs to: ShotGrid's, else the shot
+        # name's (STRM_E3_0214 -> EP_3), else the plate file's - never only the
+        # plate file's, whose name is often the camera's (A001C003_...)
+        own = (planner.shots.get(shot) or {}).get("sequence")
+        guessed = own or planner.sequence_for_shot(shot) or item.sequence_code
+        sequence, note = planner.conform_sequence(f.get("sequence"), shot, guessed)
+        if note:
+            item.own_notes.append(note)
+        planner.evaluate(item, shot_code=f["shot"], sequence_code=sequence or guessed or "")
         item.shot_status = f.get("status") or bulk_status
         item.task_template = f.get("task_template") or bulk_template
         item.handles = ingest_sheet.parse_handles(f.get("handles"))
