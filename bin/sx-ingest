@@ -5,6 +5,7 @@
 #   sx-ingest watch /OSMOR/jobs/SlateX/ingest_dropbox --project storm --sg-env ~/.sx/ingest.env
 #   sx-ingest qc    /OSMOR/.../STRM_E1_0010
 #   sx-ingest cut   cut_v012.edl
+#   sx-ingest doctor --project storm --shot STRM_E3_0214 --expect-config 6a3ea1a
 #
 # Runs with the Python that ShotGrid Desktop ships (tk-core is made for it),
 # else the system python3. SX_INGEST_PYTHON overrides.

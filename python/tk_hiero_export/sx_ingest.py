@@ -10,6 +10,7 @@ SlateX headless ingest: the ingest panel's fast ingest, without Hiero.
   sx-ingest watch DROPBOX --project storm [--once]
   sx-ingest qc    PLATE_OR_FOLDER ...          (no ShotGrid)
   sx-ingest cut   CUT_LIST [--fps 24]          (no ShotGrid)
+  sx-ingest doctor --project storm [--shot STRM_E3_0214] [--expect-config 6a3ea1a]
 
 run    plates from folders, a shot sheet and/or an editor's cut list (EDL,
        FCP7 XML, FCPX, OTIO); plate QC; Shots, plates in place, Versions,
@@ -18,6 +19,9 @@ run    plates from folders, a shot sheet and/or an editor's cut list (EDL,
 watch  runs "run" for every sheet / cut list dropped into DROPBOX (a sheet
        and a cut list with the same name go together), then files them under
        _done/ or _failed/ with their report.
+doctor read-only live check: the config commit the project really runs, plate
+       / MOV paths for a real Shot, the ingest settings, the saved Hiero
+       preset, and the review slate in Nuke -t. Exit 0 OK, 2 warnings, 1 failed.
 """
 
 import argparse
@@ -35,6 +39,7 @@ if HERE not in sys.path:
 import cutlist  # noqa: E402
 import fast_ingest  # noqa: E402
 import headless  # noqa: E402
+import ingest_doctor  # noqa: E402
 import ingest_options  # noqa: E402
 import ingest_plan  # noqa: E402
 import ingest_report  # noqa: E402
@@ -354,7 +359,25 @@ def build_parser():
     c.add_argument("cut_list")
     c.add_argument("--fps", type=float, default=24.0)
     c.add_argument("--shot-pattern")
+    d = sub.add_parser("doctor", help="read-only live check of the set-up (config, paths, preset, slate)")
+    d.add_argument("--project", required=True, help="ShotGrid project name, code or id")
+    d.add_argument("--sg-env", help="script-key file (default: the ShotGrid Desktop login)")
+    d.add_argument("--core", help="tk-core python folder (default: found automatically)")
+    d.add_argument("--shot", help="Shot code to resolve paths for (default: the newest Shot)")
+    d.add_argument("--expect-config", help="config commit the project should run, e.g. 6a3ea1a")
+    d.add_argument("--nuke", help="Nuke executable for the slate test (default: review_nuke / found)")
+    d.add_argument("--no-slate", action="store_true", help="skip the Nuke -t slate test")
+    d.add_argument("--keep", action="store_true", help="keep the slate self-test MOV")
     return parser
+
+
+def cmd_doctor(args, connect):
+    session = connect()
+    try:
+        return ingest_doctor.run(session, say, shot=args.shot, expect_config=args.expect_config,
+                                 nuke=args.nuke, skip_slate=args.no_slate, keep=args.keep)
+    finally:
+        session.close()
 
 
 def main(argv=None, connect=None):
@@ -365,7 +388,7 @@ def main(argv=None, connect=None):
         except Exception as exc:
             say("ERROR: %s" % exc)
             return 1
-    if args.command not in ("run", "watch"):
+    if args.command not in ("run", "watch", "doctor"):
         build_parser().print_help()
         return 1
 
@@ -373,6 +396,14 @@ def main(argv=None, connect=None):
         return headless.bootstrap(args.project, sg_env=args.sg_env, core=args.core, log=say)
 
     connect = connect or default_connect
+    if args.command == "doctor":
+        try:
+            return cmd_doctor(args, connect)
+        except Exception as exc:
+            say("ERROR: %s" % exc)
+            if type(exc).__name__ != "HeadlessError":
+                say(traceback.format_exc())
+            return 1
     kwargs = dict(plate_roots=args.plate_root, handles=args.handles, status=args.status,
                   task_template=args.task_template, cut_type=args.cut_type,
                   movs=not args.no_movs, qc=not args.no_qc, in_place=args.in_place,

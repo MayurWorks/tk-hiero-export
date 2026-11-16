@@ -139,9 +139,17 @@ The panel's fast ingest without Hiero. It uses the same code (`ingest_service.py
     sx-ingest watch /OSMOR/jobs/SlateX/ingest_dropbox/storm --project storm --sg-env ~/.sx/ingest.env
     sx-ingest qc    /OSMOR/.../STRM_E1_0010          # QC only, no ShotGrid
     sx-ingest cut   cut_v012.edl                    # what a cut list holds, no ShotGrid
+    sx-ingest doctor --project storm --shot STRM_E3_0214 --expect-config 6a3ea1a   # live set-up check
 
 - **Login:** a script-key file (`--sg-env`, with `SHOTGRID_URL`, `SCRIPT_NAME`, `SHOTGRID_API_KEY` and optionally `SHOTGRID_HTTP_PROXY`). Without it, sx-ingest uses whoever is logged in to ShotGrid Desktop on that machine. A watch folder on a server needs the script key.
 - **tk-core:** `--core`, or `$SX_TK_CORE`, or the newest core Desktop has cached under `~/.shotgun`, or the shared bundle cache.
 - **Report:** every run writes `ingest_report.html` and `ingest_report.json`, by default to `~/.shotgun/logs/sx_ingest/<time>/`. The panel's **Open report** button shows the same report for the last panel ingest.
 - **Exit codes:** 0 when everything was ingested, 2 when some plates were not, 1 on error.
+- **Doctor:** read-only (no ShotGrid writes, no folders, no plates touched). One line per check, `OK` / `WARN` / `FAIL`:
+  - **config:** the Pipeline Configuration and config commit the project really runs (`--expect-config` fails if it is another), and that `shot_plate` is `<Shot>.####.exr`, not the old `p###` layout.
+  - **paths:** the plate and review MOV paths of one real Shot (`--shot`, default the newest), resolved by Toolkit.
+  - **settings:** the ingest settings from the configuration; the slate `.nk` and vendor logo exist.
+  - **preset:** the saved Hiero `SlateX Ingest` preset under `~/.nuke/Processors`: matches the templates, or is stale (the next ingest rebuilds it and logs "rebuilding it from the templates").
+  - **slate:** `Nuke -t` renders the self-test MOV in a temporary folder (deleted after; `--keep` keeps it) and must report `netflix slate`; the built-in fallback slate is a failure. No render licence: it retries with `-i`. `--no-slate` skips it.
+  - Exit 0: all OK; 2: warnings only; 1: something failed.
 - **Watch folder:** drop `name.csv` / `name.xlsx` and/or `name.edl` (the same name means they go together). After `--settle` seconds without changes they are ingested, then moved with their report to `_done/` (everything ingested) or `_failed/` (something wasn't, or the run crashed: see `error.txt`). Only one watcher can run per folder. `resources/sx-ingest-watch.service` runs it as a systemd service.
