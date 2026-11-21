@@ -51,7 +51,7 @@ FCM: NON-DROP FRAME
 
 BUTTONS = ("Add selected", "Add folder...", "Load shot sheet...", "Load cut list...",
            "Apply to selected rows", "Clear list", "Ingest", "Test MOV render",
-           "Retry failed MOVs", "Open MOV log", "Open report")
+           "Retry failed MOVs", "Re-render MOVs", "Open MOV log", "Open report")
 
 
 # -- fakes ---------------------------------------------------------------------------
@@ -527,3 +527,35 @@ def test_edited_scope_reaches_the_slate_and_off_fast_warning(panel_mod, tmp_path
     slate = panel_mod.review_job.read_job(job)["slate"]
     assert slate["SCOPE"] == "Remove rig and wires"
     assert slate["SHOOT_LOCATION"] == "Rooftop"                # a slate extra, not the plate column
+
+
+def test_rerender_button_makes_the_mov_again_with_the_scope_production_wrote_later(
+        panel_mod, tmp_path, qapp):
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E1_0010")
+    app = FakeApp(tmp_path)
+    app.settings["review_scope_field"] = "sg_scope_of_work"
+    panel = open_panel(panel_mod, app)
+    panel.add_paths([str(plates)])
+    wait_qc(qapp, panel)
+    button(panel, "Ingest").click()
+    wait(qapp, lambda: panel._fast["done"])
+    panel._poll_fast()
+    assert len(panel_mod.started) == 1
+    job_path = [a for a in panel_mod.started[0] if a.endswith(".job.json")][0]
+    assert not panel_mod.review_job.read_job(job_path)["slate"].get("SCOPE")
+
+    app.shotgun.db["Shot"][0]["sg_scope_of_work"] = "Remove the rig, keep the actor"   # written in the web app
+    button(panel, "Re-render MOVs").click()
+    wait(qapp, lambda: "Re-render MOVs: 1 MOV(s) rendering" in log_text(panel))
+    wait(qapp, lambda: panel._rerender_button.isEnabled())
+    assert len(panel_mod.started) == 2 and panel_mod.started[1][-1] == job_path
+    slate = panel_mod.review_job.read_job(job_path)["slate"]
+    assert slate["SCOPE"] == "Remove the rig, keep the actor"
+    assert app.shotgun.db["Version"] and len(app.shotgun.db["Version"]) == 1   # no new Version
+
+
+def test_rerender_button_with_nothing_loaded_says_what_to_do(panel_mod, tmp_path, qapp):
+    panel = open_panel(panel_mod, FakeApp(tmp_path))
+    button(panel, "Re-render MOVs").click()
+    assert "load or highlight the shots" in log_text(panel) and panel._rerender_button.isEnabled()

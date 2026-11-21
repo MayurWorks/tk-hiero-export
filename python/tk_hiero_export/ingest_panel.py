@@ -19,11 +19,11 @@ from sgtk.platform.qt import QtCore, QtGui
 try:
     from . import ingest, ingest_options, ingest_plan, ingest_scan, ingest_timeline
     from . import fast_ingest, review_dispatch, review_job
-    from . import cutlist, ingest_report, ingest_service
+    from . import cutlist, ingest_report, ingest_service, rerender
 except ImportError:  # pragma: no cover - tests load the modules flat
     import ingest, ingest_options, ingest_plan, ingest_scan, ingest_timeline
     import fast_ingest, review_dispatch, review_job
-    import cutlist, ingest_report, ingest_service
+    import cutlist, ingest_report, ingest_service, rerender
 
 COLUMNS = ["Use", "Sequence", "Shot", "Frames", "Size", "Match", "Status", "Task template",
            "Scope of work", "QC", "Cut", "Notes / result"]
@@ -222,6 +222,13 @@ class IngestPanel(QtGui.QWidget):
         retry = QtGui.QPushButton("Retry failed MOVs")
         retry.setToolTip("Renders and uploads again every MOV of this panel's last run that failed.")
         retry.clicked.connect(self.retry_failed_movs)
+        again = QtGui.QPushButton("Re-render MOVs")
+        again.setToolTip("Makes the review MOV again for the highlighted shots (or every ticked one) "
+                         "from ShotGrid and the disk: the newest plate and the Shot's Scope of Work, "
+                         "Description and status on the slate. The Version's MOV is replaced; "
+                         "nothing else changes. Ingest again first to save a scope you edited here.")
+        again.clicked.connect(self.rerender_movs)
+        self._rerender_button = again
         show_log = QtGui.QPushButton("Open MOV log")
         show_log.clicked.connect(self.open_mov_log)
         show_report = QtGui.QPushButton("Open report")
@@ -231,6 +238,7 @@ class IngestPanel(QtGui.QWidget):
         bar.addWidget(QtGui.QLabel("Review MOVs:"))
         bar.addWidget(test)
         bar.addWidget(retry)
+        bar.addWidget(again)
         bar.addWidget(show_log)
         bar.addWidget(show_report)
         bar.addStretch(1)
@@ -295,6 +303,61 @@ class IngestPanel(QtGui.QWidget):
         if getattr(self, "_fast_timer", None) is not None and not self._fast_timer.isActive():
             self._fast["started"] = time.time()
             self._fast_timer.start()
+
+    def rerender_movs(self):
+        """Review MOVs of the highlighted / ticked shots again (see rerender.py).
+        ShotGrid and the disk are read in a thread; the panel stays live."""
+        codes = sorted(set(it.shot_code for it in self._target_items() if it.shot_code))
+        if not codes:
+            self._say("Re-render MOVs: load or highlight the shots whose MOV to make again")
+            return
+        if getattr(self, "_rerendering", False):
+            self._say("Re-render MOVs: still working on the last request")
+            return
+        try:
+            _user, config = self._fast_config(ingest_options.RunOptions(in_place=True))
+            dispatch = review_dispatch.Dispatch(self._dispatch_settings(), log=self._app.log_info)
+        except Exception as exc:
+            self._app.log_exception("Re-render MOVs could not start")
+            self._say("Re-render MOVs could not start: %s" % exc)
+            return
+        app, out = self._app, []
+        self._rerendering = True
+        self._rerender_button.setEnabled(False)
+        self._say("Re-render MOVs: looking at %d shot(s)..." % len(codes))
+
+        def work():
+            try:
+                result = rerender.plan(app.sgtk.shotgun, app.context.project, config, shot_codes=codes)
+                for code, why in result.skipped:
+                    out.append("SKIP %s: %s" % (code, why))
+                if result.jobs:
+                    paths = rerender.write_jobs(result.jobs)
+                    where, message = dispatch.run(paths, review_job.read_job)
+                    out.append("Re-render MOVs: " + message)
+                    self._mov_log = getattr(dispatch, "last_log", None) or getattr(self, "_mov_log", None)
+                else:
+                    out.append("Re-render MOVs: nothing to render")
+            except Exception as exc:
+                app.log_exception("Re-render MOVs failed")
+                out.append("Re-render MOVs failed: %s" % exc)
+            out.append(None)  # done
+
+        def report():
+            while out:
+                line = out.pop(0)
+                if line is None:
+                    timer.stop()
+                    self._rerendering = False
+                    self._rerender_button.setEnabled(True)
+                else:
+                    self._say(line)
+
+        timer = QtCore.QTimer(self)
+        timer.setInterval(500)
+        timer.timeout.connect(report)
+        timer.start()
+        threading.Thread(target=work, name="sx-rerender", daemon=True).start()
 
     def open_report(self):
         path = getattr(self, "_last_report", None)

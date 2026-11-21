@@ -11,6 +11,8 @@ SlateX headless ingest: the ingest panel's fast ingest, without Hiero.
   sx-ingest qc    PLATE_OR_FOLDER ...          (no ShotGrid)
   sx-ingest cut   CUT_LIST [--fps 24]          (no ShotGrid)
   sx-ingest doctor --project storm [--shot STRM_E3_0214] [--expect-config 6a3ea1a]
+  sx-ingest rerender --project storm (--shots A B | --sequence EP_3 | --all)
+                  [--changed] [--dry-run]
 
 run    plates from folders, a shot sheet and/or an editor's cut list (EDL,
        FCP7 XML, FCPX, OTIO); plate QC; Shots, plates in place, Versions,
@@ -19,6 +21,11 @@ run    plates from folders, a shot sheet and/or an editor's cut list (EDL,
 watch  runs "run" for every sheet / cut list dropped into DROPBOX (a sheet
        and a cut list with the same name go together), then files them under
        _done/ or _failed/ with their report.
+rerender the review MOV of shots that are already ingested, made again from
+       ShotGrid and the disk (newest plate, the Shot's Scope of Work /
+       Description / status on the slate); the Version's MOV is replaced.
+       --changed: only shots whose slate differs from the MOV's. Nothing else
+       is touched (no Version, plate or Cut).
 doctor read-only live check: the config commit the project really runs, plate
        / MOV paths for a real Shot, the ingest settings, the saved Hiero
        preset, and the review slate in Nuke -t. Exit 0 OK, 2 warnings, 1 failed.
@@ -46,7 +53,9 @@ import ingest_report  # noqa: E402
 import ingest_scan  # noqa: E402
 import ingest_service as service  # noqa: E402
 import plate_qc  # noqa: E402
+import rerender as rerender_mod  # noqa: E402
 import review_dispatch  # noqa: E402
+import review_job  # noqa: E402
 
 SHEETS = (".csv", ".xlsx", ".xlsm")
 CUTS = cutlist.EXTENSIONS
@@ -359,6 +368,14 @@ def build_parser():
     c.add_argument("cut_list")
     c.add_argument("--fps", type=float, default=24.0)
     c.add_argument("--shot-pattern")
+    r = sub.add_parser("rerender", help="make the review MOV of ingested shots again (new scope on the slate)")
+    shotgrid(r)
+    r.add_argument("--shots", nargs="*", default=[], help="Shot codes")
+    r.add_argument("--sequence", help="every ingested Shot of this Sequence (e.g. EP_3)")
+    r.add_argument("--all", action="store_true", help="every ingested Shot of the project")
+    r.add_argument("--changed", action="store_true",
+                   help="only shots whose slate (scope, description, status) differs from the MOV's")
+    r.add_argument("--dry-run", action="store_true", help="list what would be rendered")
     d = sub.add_parser("doctor", help="read-only live check of the set-up (config, paths, preset, slate)")
     d.add_argument("--project", required=True, help="ShotGrid project name, code or id")
     d.add_argument("--sg-env", help="script-key file (default: the ShotGrid Desktop login)")
@@ -369,6 +386,45 @@ def build_parser():
     d.add_argument("--no-slate", action="store_true", help="skip the Nuke -t slate test")
     d.add_argument("--keep", action="store_true", help="keep the slate self-test MOV")
     return parser
+
+
+def rerender(session, shots=(), sequence=None, everything=False, changed=False, dry_run=False):
+    """Review MOVs of ingested shots again. Returns the exit code."""
+    if not (shots or sequence or everything):
+        say("give --shots, --sequence or --all")
+        return 1
+    get = session.get_setting
+    options = ingest_options.RunOptions(in_place=True)  # no plate template needed to re-render
+    config = service.fast_config(get, session.get_template, options, session.core, session.human_user(),
+                                 getattr(session.tk, "templates", None))
+    config["fps"] = service.project_expect(session.sg, session.project).get("fps") or \
+        get("ingest_edit_fps") or 24
+    result = rerender_mod.plan(session.sg, session.project, config, shot_codes=list(shots) or None,
+                               sequence=sequence, changed_only=changed)
+    for code, why in result.skipped:
+        say("SKIP %s: %s" % (code, why))
+    for job in result.jobs:
+        say(rerender_mod.describe(job))
+    if not result.jobs:
+        say("nothing to re-render")
+        return 0 if result.skipped or dry_run else 1
+    if dry_run:
+        say("dry run: %d review MOV(s) would be rendered" % len(result.jobs))
+        return 0
+    paths = rerender_mod.write_jobs(result.jobs)
+    dispatch = review_dispatch.Dispatch(service.dispatch_settings(
+        get, session.serialized_user(), project_name=session.project.get("name")), log=say)
+    _where, message = dispatch.run(paths, review_job.read_job)
+    say("review MOVs: %s" % message)
+    return 0 if _where else 1
+
+
+def cmd_rerender(args, connect):
+    session = connect()
+    try:
+        return rerender(session, args.shots, args.sequence, args.all, args.changed, args.dry_run)
+    finally:
+        session.close()
 
 
 def cmd_doctor(args, connect):
@@ -388,7 +444,7 @@ def main(argv=None, connect=None):
         except Exception as exc:
             say("ERROR: %s" % exc)
             return 1
-    if args.command not in ("run", "watch", "doctor"):
+    if args.command not in ("run", "watch", "doctor", "rerender"):
         build_parser().print_help()
         return 1
 
@@ -399,6 +455,14 @@ def main(argv=None, connect=None):
     if args.command == "doctor":
         try:
             return cmd_doctor(args, connect)
+        except Exception as exc:
+            say("ERROR: %s" % exc)
+            if type(exc).__name__ != "HeadlessError":
+                say(traceback.format_exc())
+            return 1
+    if args.command == "rerender":
+        try:
+            return cmd_rerender(args, connect)
         except Exception as exc:
             say("ERROR: %s" % exc)
             if type(exc).__name__ != "HeadlessError":
