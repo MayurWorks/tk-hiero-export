@@ -83,8 +83,47 @@ def config_info(tk):
             getattr(descriptor, "version", None) if descriptor is not None else None)
 
 
-def check_config(report, session, expect=None):
+def git_commit(path, run=None):
+    """(commit, dirty) of the git checkout at ``path``; (None, False) when it
+    is not one. A path-descriptor config (storm: /apps/shotgun/repos/NFA/
+    nfa-shotgun-configuration) has no descriptor version: its commit is
+    whatever that folder has checked out."""
+    import subprocess
+
+    run = run or (lambda args: subprocess.run(args, capture_output=True, text=True, timeout=20))
+    try:
+        head = run(["git", "-C", path, "rev-parse", "HEAD"])
+        if head.returncode != 0:
+            return None, False
+        status = run(["git", "-C", path, "status", "--porcelain", "--untracked-files=no"])
+        return head.stdout.strip(), bool(status.stdout.strip())
+    except Exception:
+        return None, False
+
+
+def config_path(tk):
+    """The folder a path / dev descriptor config is read from, else None."""
+    descriptor = getattr(tk, "configuration_descriptor", None)
+    for getter in ("get_path",):
+        try:
+            path = getattr(descriptor, getter)()
+            if path and os.path.isdir(path):
+                return path
+        except Exception:
+            pass
+    return None
+
+
+def check_config(report, session, expect=None, git=None):
     name, pc_id, uri, version = config_info(session.tk)
+    folder, dirty = None, False
+    if not version:
+        folder = config_path(session.tk)
+        if folder:
+            version, dirty = git_commit(folder, git)
+            if dirty:
+                report.add(WARN, "config", "the config folder %s has uncommitted changes: what runs "
+                           "is not exactly commit %s" % (folder, (version or "?")[:7]))
     core = getattr(session.tk, "version", None)
     report.add(INFO, "config", "tk-core %s; Pipeline Configuration %s (id %s)\n%s"
                % (core or "?", name or "?", pc_id or "?", uri or "descriptor unknown"))
@@ -92,9 +131,11 @@ def check_config(report, session, expect=None):
         if version and (str(version).startswith(expect) or expect.startswith(str(version))):
             report.add(OK, "config", "config commit %s is the one expected (%s)" % (version, expect))
         else:
-            report.add(FAIL, "config", "config is at %s, expected %s: point the project's Pipeline "
-                       "Configuration at %s (Descriptor field), then restart Desktop/Hiero/Nuke"
-                       % (version or "an unknown version", expect, expect))
+            where = ("check out %s in %s (path descriptor: no ShotGrid change)" % (expect, folder)
+                     if folder else "point the project's Pipeline Configuration at %s (Descriptor field)"
+                     % expect)
+            report.add(FAIL, "config", "config is at %s, expected %s: %s, then restart Desktop/Hiero/Nuke"
+                       % ((version or "an unknown version")[:12], expect, where))
     templates = getattr(session.tk, "templates", None) or {}
     plate = templates.get("shot_plate")
     if plate is None:

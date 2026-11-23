@@ -488,7 +488,7 @@ def test_typed_sequence_is_conformed_like_a_sheet(panel_mod, tmp_path, qapp):
     assert panel._items[0].sequence_code == "EP_3"
 
 
-def test_edited_scope_reaches_the_slate_and_off_fast_warning(panel_mod, tmp_path, qapp, monkeypatch):
+def test_edited_scope_reaches_the_slate_and_the_hiero_export(panel_mod, tmp_path, qapp, monkeypatch):
     plates = tmp_path / "plates"
     _plate(plates, "STRM_E1_0010")
     sheet = tmp_path / "shots.csv"
@@ -508,12 +508,14 @@ def test_edited_scope_reaches_the_slate_and_off_fast_warning(panel_mod, tmp_path
     panel._table.item(row, panel_mod.C_SCOPE).setText("Remove rig and wires")   # artist corrects it
     qapp.processEvents()
 
-    # Fast off: the Hiero export does not write the scope -> said, not silent
+    # Fast off: the Hiero export's Shot updater gets the edited scope
     monkeypatch.setattr(panel_mod.ingest_timeline, "build_sequences", lambda items, log: (["seq"], []))
     monkeypatch.setattr(panel_mod.ingest, "run_ingest", lambda *a, **k: True)
+    panel_mod.ingest_options.PENDING_SHOT_TEXT.clear()
     panel._fast_box.setChecked(False)
     button(panel, "Ingest").click()
-    assert "the Scope of Work / Description of 1 shot(s) (STRM_E1_0010) are NOT written" in log_text(panel)
+    assert "Scope of Work / Description of 1 shot(s) go to ShotGrid with the Hiero export" in log_text(panel)
+    assert panel_mod.ingest_options.shot_text_for("STRM_E1_0010") == {"scope": "Remove rig and wires"}
     panel._running = False
     panel._go.setEnabled(True)
 

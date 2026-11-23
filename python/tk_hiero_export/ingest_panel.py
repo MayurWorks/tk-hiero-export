@@ -877,13 +877,11 @@ class IngestPanel(QtGui.QWidget):
         if options.fast:
             self._start_fast(todo, options)
             return
-        # the Hiero export applies Status and Task Template (as tags) but not
-        # these two: say so, never drop them silently
-        lost = [it.shot_code for it in todo if it.scope or getattr(it, "description", None)]
-        if lost:
-            self._say("Fast ingest is off: the Scope of Work / Description of %d shot(s) (%s) are "
-                      "NOT written to ShotGrid by the Hiero export. Tick Fast ingest to apply them."
-                      % (len(lost), ", ".join(lost[:5]) + (", ..." if len(lost) > 5 else "")))
+        # the Hiero export's Shot updater writes Scope of Work / Description
+        # (tag on the track item + this session's list, see ingest_options)
+        texts = ingest_options.remember_shot_text(todo)
+        if texts:
+            self._say("Scope of Work / Description of %d shot(s) go to ShotGrid with the Hiero export" % texts)
         for it, destination, frames in move:  # Hiero export: Replace plates
             folder = fast_ingest.move_aside(destination, frames)
             self._say("%s: previous plate moved to %s" % (it.shot_code, folder))

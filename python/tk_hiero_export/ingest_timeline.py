@@ -50,12 +50,16 @@ def _add_clip_to_track(track, clip, name, position, duration):
     return track_item
 
 
-def _tag(track_item, names):
-    """Put a Hiero tag called ``name`` on ``track_item`` for each name."""
+def _tag(track_item, names, text=None):
+    """Put a Hiero tag called ``name`` on ``track_item`` for each name; the
+    shot-text tag carries the Scope of Work / Description."""
     import hiero.core
 
     for name in names:
-        track_item.addTag(hiero.core.Tag(name))
+        tag = hiero.core.Tag(name)
+        if name == ingest_options.SHOT_TEXT_TAG and text:
+            ingest_options.tag_shot_text(tag, text)
+        track_item.addTag(tag)
 
 
 def _read_clip(sequence, log=None):
@@ -124,7 +128,8 @@ def build_sequences(items, logger=None, in_place=False):
                             log("Timeline %s: %s skipped (%s)" % (sequence_code, setter, exc))
                 track_item = _add_clip_to_track(track, clip, item.shot_code, position, duration)
                 try:
-                    _tag(track_item, ingest_options.tags_for(item, in_place))
+                    _tag(track_item, ingest_options.tags_for(item, in_place),
+                         ingest_options.shot_text(item))
                 except Exception:
                     # an untagged plate would be exported without its status:
                     # take it off the timeline instead

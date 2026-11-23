@@ -30,6 +30,91 @@ HANDLES_KEYS = (("cutUseHandles", True), ("cutHandles", None))
 START_FRAME_KEYS = (("startFrameSource", "Custom"), ("startFrameIndex", None))
 
 
+# Scope of Work and Description travel to the Hiero export's Shot updater
+# (shot_updater.py) on a tag of the track item - metadata keys below - and,
+# for the same Hiero session, in PENDING_SHOT_TEXT keyed by shot code (Hiero
+# builds can drop tag metadata). Same rules as the fast ingest: the scope goes
+# to review_scope_field when the Shot has that field (never into Description),
+# a blank value never clears what ShotGrid has.
+SHOT_TEXT_TAG = "SX shot text"
+SCOPE_KEY = "tag.sx_scope"
+DESCRIPTION_KEY = "tag.sx_description"
+DESCRIPTION_FIELD = "description"
+PENDING_SHOT_TEXT = {}
+
+
+def shot_text(item):
+    """{"scope": ..., "description": ...} of a plan item, only what is set."""
+    text = {}
+    if (getattr(item, "scope", None) or "").strip():
+        text["scope"] = item.scope.strip()
+    if (getattr(item, "description", None) or "").strip():
+        text["description"] = item.description.strip()
+    return text
+
+
+def remember_shot_text(items):
+    """Keep the text of ``items`` for the export's Shot updater. Returns how
+    many shots have some."""
+    count = 0
+    for item in items:
+        text = shot_text(item)
+        if text:
+            PENDING_SHOT_TEXT[item.shot_code] = text
+            count += 1
+    return count
+
+
+def tag_shot_text(tag, text):
+    """Write ``text`` into a Hiero tag's metadata. Never raises."""
+    try:
+        meta = tag.metadata()
+        if text.get("scope"):
+            meta.setValue(SCOPE_KEY, text["scope"])
+        if text.get("description"):
+            meta.setValue(DESCRIPTION_KEY, text["description"])
+        return True
+    except Exception:
+        return False
+
+
+def shot_text_for(shot_code, tags=()):
+    """The text for ``shot_code``: from the track item's shot-text tag, else
+    from PENDING_SHOT_TEXT. {} when there is none."""
+    for tag in tags or ():
+        try:
+            if tag.name() != SHOT_TEXT_TAG:
+                continue
+            meta = tag.metadata()
+            text = {}
+            for key, name in ((SCOPE_KEY, "scope"), (DESCRIPTION_KEY, "description")):
+                value = meta.value(key) if meta.hasKey(key) else None
+                if value and str(value).strip():
+                    text[name] = str(value).strip()
+            if text:
+                return text
+        except Exception:
+            continue
+    return dict(PENDING_SHOT_TEXT.get(shot_code) or {})
+
+
+def shot_text_fields(text, scope_field, shot_fields):
+    """Shot data for ``text``. ``shot_fields``: the Shot's field names.
+    Returns (data, warnings). The scope goes to ``scope_field`` only when the
+    Shot has it; Description is only written with a real value."""
+    data, warnings = {}, []
+    fields = set(shot_fields or ())
+    if text.get("scope"):
+        if scope_field and scope_field in fields:
+            data[scope_field] = text["scope"]
+        else:
+            warnings.append("Scope of Work NOT saved: Shot has no field %s (run "
+                            "nfa-shotgrid-project-creator/ensure_schema.py)" % (scope_field or "(none set)"))
+    if text.get("description") and scope_field != DESCRIPTION_FIELD and DESCRIPTION_FIELD in fields:
+        data[DESCRIPTION_FIELD] = text["description"]
+    return data, warnings
+
+
 class RunOptions(object):
     """Run-wide choices. ``None`` means "leave the preset as it is".
 
@@ -52,6 +137,8 @@ class RunOptions(object):
 def tags_for(item, in_place=False):
     """Hiero tag names to put on the item's track item."""
     names = [IN_PLACE_TAG] if in_place else []
+    if shot_text(item):
+        names.append(SHOT_TEXT_TAG)
     if item.shot_status:
         names.append(STATUS_TAG % item.shot_status)
     if item.task_template:

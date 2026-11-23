@@ -14,6 +14,7 @@ from hiero.exporters import FnShotExporter
 from .base import ShotgunHieroObjectBase
 from .collating_exporter import CollatingExporter
 
+from . import ingest_options
 from . import (
     HieroGetShot,
     HieroUpdateShot,
@@ -119,6 +120,28 @@ class ShotgunShotUpdater(
             "tail_out": tail_out,
             "working_duration": working_duration,
         }
+
+    def _shot_text_data(self, shot_type):
+        """Scope of Work / Description for this Shot, {} when the panel gave
+        none. Never stops the export."""
+        name = "?"
+        try:
+            name = self.shotName()
+            text = ingest_options.shot_text_for(name, self._item.tags())
+            if not text:
+                return {}
+            fields = getattr(self.app, "_sx_shot_fields", None)
+            if fields is None:
+                fields = set(self.app.shotgun.schema_field_read(shot_type))
+                self.app._sx_shot_fields = fields
+            scope_field = self.app.get_setting("review_scope_field") or "sg_scope_of_work"
+            data, warnings = ingest_options.shot_text_fields(text, scope_field, fields)
+            for warning in warnings:
+                self.app.log_warning("%s: %s" % (name, warning))
+            return data
+        except Exception as exc:
+            self.app.log_warning("%s: Scope of Work / Description not written: %s" % (name, exc))
+            return {}
 
     def taskStep(self):
         """
@@ -278,6 +301,10 @@ class ShotgunShotUpdater(
 
         if template is not None:
             sg_shot["task_template"] = template
+
+        # Scope of Work / Description from the ingest panel (shot sheet / Scope
+        # cell): the same rules as the fast ingest
+        sg_shot.update(self._shot_text_data(shot_type))
 
         # commit the changes and update the thumbnail
         self.app.execute_hook_method(

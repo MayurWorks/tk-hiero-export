@@ -414,3 +414,58 @@ def test_scope_field_present_missing_and_empty(doc):
     report = doc.Report(lambda m: None)
     doc.check_scope_field(report, Session(FakeTK({}), settings={"review_scope_field": ""}))
     assert report.lines[0][0] == "INFO"
+
+
+# -- a path-descriptor config (storm): the commit is the folder's git HEAD ------------------------
+def _path_config(tmp_path, dirty=False):
+    import subprocess
+    repo = tmp_path / "nfa-shotgun-configuration"
+    repo.mkdir()
+    git = lambda *a: subprocess.run(["git", "-C", str(repo)] + list(a), check=True, capture_output=True)  # noqa: E731
+    git("init", "-q")
+    (repo / "a.yml").write_text("x: 1\n")
+    git("add", "-A")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c")
+    if dirty:
+        (repo / "a.yml").write_text("x: 2\n")
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+    class PathDescriptor(object):
+        version = None
+
+        def get_uri(self):
+            return "sgtk:descriptor:path?linux_path=%s" % repo
+
+        def get_path(self):
+            return str(repo)
+
+    return repo, head, PathDescriptor()
+
+
+@needs_tk
+def test_path_descriptor_config_is_checked_by_its_git_commit(doc, tmp_path):
+    repo, head, descriptor = _path_config(tmp_path)
+    tk = FakeTK(real_templates())
+    tk.configuration_descriptor = descriptor
+    report = doc.Report(lambda m: None)
+    doc.check_config(report, Session(tk), expect=head[:7])
+    assert levels(report, "config") == ["OK", "OK"]
+    report = doc.Report(lambda m: None)
+    doc.check_config(report, Session(tk), expect="5ae1fca")
+    fail = [m for lvl, _c, m in report.lines if lvl == "FAIL"][0]
+    assert "check out 5ae1fca in %s" % repo in fail and "no ShotGrid change" in fail
+
+
+@needs_tk
+def test_uncommitted_changes_in_the_config_folder_are_a_warning(doc, tmp_path):
+    repo, head, descriptor = _path_config(tmp_path, dirty=True)
+    tk = FakeTK(real_templates())
+    tk.configuration_descriptor = descriptor
+    report = doc.Report(lambda m: None)
+    doc.check_config(report, Session(tk), expect=head[:7])
+    assert "WARN" in levels(report, "config")
+    assert any("uncommitted changes" in m for lvl, _c, m in report.lines if lvl == "WARN")
+
+
+def test_git_commit_of_a_folder_that_is_not_a_repo(doc, tmp_path):
+    assert doc.git_commit(str(tmp_path)) == (None, False)
