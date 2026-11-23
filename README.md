@@ -97,6 +97,9 @@ The columns the ingest reads (Shot, plate path, Sequence, Status, Handles, Cut�
 - **Panel:** **Load shot sheet…** (or drop the file on the panel), check the rows, then ingest. Tick *Dry run (preview only)* first to see what would happen.
 - **Headless:** `sx-ingest run --project storm --sheet shots.xlsx [--dry-run]`.
 
+## Faster MOV upload
+A ProRes 4444 12-bit review MOV is hundreds of MB per shot, and ShotGrid transcodes whatever it receives for the web anyway. The review render therefore writes a second, small H.264 file (`<Shot>_h264.mov`, same slate and burn-ins) in the same Nuke pass, and uploads that to the Version; the ProRes master stays in `mov/HD/` and is the Version's Path to Movie. A dropped upload is retried (3 tries). The job file and the log carry `render_seconds`, `upload_seconds`, `upload_mb` and MB/s, so the slow part is measured, not guessed. `review_upload_proxy: none` uploads the master as before; no proxy is made when `review_codec` is already h264 or a studio slate `.nk` writes the MOV. Applies to the fast ingest, Re-render MOVs and Send to Review from Nuke.
+
 ## Frame numbering the panel understands
 `name.1001.exr`, `name_1001.exr` and `name-1001.exr` are all the same kind of sequence (a picked frame, a folder, `name_####.exr`, `name_%04d.exr`, a shot-sheet Plate column). Whatever the source numbering, the ingested plate is `<Shot>.####.exr` and its PublishedFile is named without the frame token. For the Hiero export path the clip is loaded with the `####` pattern, then `%04d`, then the first frame, and the first form that reads every frame is used; if none does, the row says which forms were tried.
 
@@ -125,7 +128,7 @@ plate (ACEScg) → fitted to HD (UHD when a 4K MOV is wanted; a 4448x3096 plate 
 - The slate group is the studio's own, from `script_struct.nk`: `resources/review/netflix_slate.nk` (`SX_NETFLIX_SLATE`, Netflix template v0.0.6). Its fields are filled per shot: Show, Submitting For, Version Name, Date, Shot Types, Shot Description, VFX Scope Of Work, Submission Note, Vendor, Shot Name, Episode, Sequence Name, Scene, Frames (slate frame - last (duration)), Media Color, and up to six optional fields (Cut In/Out, Handles, Plate size @ fps, then any other shot-sheet columns). Empty fields are hidden, as in the template. Shot-sheet columns map by name: *Shot Types*, *Shot Description*, *Submission Note* (or *Notes*), *Scene*, *Episode*, *Vendor*, *Show*, *Media Color*.
 - The slate is the frame before the plate (1000 for a 1001 plate) and shows a frame of the shot from the middle of the cut.
 - Burn-ins on every plate frame, as in the studio script: logo + vendor (top left), version name (top centre), date (top right), submission note (bottom left), timecode (bottom centre), frame (bottom right), Open Sans.
-- Settings: `review_slate_nk`, `review_codec` (`prores4444`, `prores422hq`, `h264`), `review_formats` (`HD`, `HD,4K`), `review_vendor`, `review_vendor_logo`, `review_media_color`, `review_show`, `review_burnins`. The slate fonts are Liberation Sans from `/usr/share/fonts`.
+- Settings: `review_slate_nk`, `review_codec` (`prores4444`, `prores422hq`, `h264`), `review_upload_proxy` (`h264` default, or `none`), `review_formats` (`HD`, `HD,4K`), `review_vendor`, `review_vendor_logo`, `review_media_color`, `review_show`, `review_burnins`. The slate fonts are Liberation Sans from `/usr/share/fonts`.
 - **Test MOV render** in the panel renders a colour-bars MOV with this slate and prints any warning (font, codec, slate group) - the quickest check on a new workstation or Nuke.
 - If the slate group cannot be loaded, the MOV still renders with the built-in slate and the job log says why.
 

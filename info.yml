@@ -107,6 +107,15 @@ configuration:
                      uploads).
         default_value: prores4444
 
+    review_upload_proxy:
+        type: str
+        description: What is uploaded to the Version. h264 (default) renders a small H.264
+                     copy (<Shot>_h264.mov, same slate and burn-ins) in the same pass and
+                     uploads that; the ProRes master stays on disk and is the Version's
+                     Path to Movie. "none" uploads the master itself (ProRes 4444 is
+                     hundreds of MB a shot, so slow).
+        default_value: h264
+
     review_formats:
         type: str
         description: Review MOVs to write, comma separated - HD (1920x1080, uploaded to

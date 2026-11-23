@@ -47,6 +47,7 @@ UHD_W, UHD_H = 3840, 2160
 THUMB_W, THUMB_H = 832, 468
 WRITE_NODE = "ReviewWrite"
 WRITE_4K_NODE = "ReviewWrite4K"
+WRITE_PROXY_NODE = "ReviewWriteProxy"
 SLATE_NODE = "SX_NETFLIX_SLATE"
 HERE = os.path.dirname(os.path.abspath(__file__))
 SLATE_NK = os.path.normpath(os.path.join(HERE, "..", "..", "resources", "review", "netflix_slate.nk"))
@@ -584,7 +585,7 @@ class Builder(object):
             node = self.rect(node, (x, 24, x + width, 64), (value, value, value), "SlateGrey%d" % i)
         return node
 
-    def write(self, source, path, first, last, movie=True, name=WRITE_NODE):
+    def write(self, source, path, first, last, movie=True, name=WRITE_NODE, codec=None):
         write = self.make("Write", name, [source])
         self.set(write, "file", path)
         self.choose(write, "file_type", ["mov" if movie else "jpeg"])
@@ -592,7 +593,7 @@ class Builder(object):
         self.choose(write, "colorspace", [self.job.get("write_colorspace")] + list(WRITE_SPACES))
         if movie:
             self.set(write, "mov64_format", "mov (QuickTime / MOV)", quiet=True)
-            self.codec(write)
+            self.codec(write, codec)
             self.set(write, "mov64_fps", float(self.job.get("fps") or 24), quiet=True)
         else:
             self.set(write, "_jpeg_quality", 0.9, quiet=True)
@@ -601,7 +602,7 @@ class Builder(object):
         self.set(write, "use_limit", True, quiet=True)
         return write
 
-    def codec(self, write):
+    def codec(self, write, family=None):
         """The job's codec (default Apple ProRes 4444 12-bit, as the studio
         slate script writes); then any ProRes, then H.264 when this Nuke
         lacks it. ShotGrid transcodes any of them for the web."""
@@ -613,7 +614,7 @@ class Builder(object):
             values = list(write[knob].values())
         except Exception:
             values = []
-        family = (self.job.get("codec") or "prores4444").lower()
+        family = (family or self.job.get("codec") or "prores4444").lower()
         order = [family] + [f for f in ("prores4444", "prores422hq", "h264") if f != family]
         for name in order:
             if name not in CODECS:
@@ -678,6 +679,9 @@ class Builder(object):
             writes.insert(0, self.write(hd, job["mov"], first, last))
         else:
             writes.append(self.write(slated, job["mov"], first, last))
+        if job.get("proxy_mov"):  # the small file that is uploaded, from the same pass
+            writes.append(self.write(hd if self.width == UHD_W else slated, job["proxy_mov"], first, last, name=WRITE_PROXY_NODE,
+                                     codec=job.get("proxy_codec")))
         thumb = None
         if job.get("thumbnail"):
             thumb = self.write(self.to_hd(plate), job["thumbnail"], mid_frame(job),
@@ -711,7 +715,7 @@ def render(nuke, job, synthetic=False):
     folder = os.path.dirname(job["mov"])
     if folder and not os.path.isdir(folder):
         os.makedirs(folder)
-    for stale in (job["mov"], job.get("mov_4k"), job.get("thumbnail")):
+    for stale in (job["mov"], job.get("mov_4k"), job.get("proxy_mov"), job.get("thumbnail")):
         if stale and os.path.exists(stale):
             os.remove(stale)
     builder = Builder(nuke, job, synthetic)
@@ -785,8 +789,37 @@ def connect(job, sg_env=None, environ=None):
     raise RuntimeError("no ShotGrid login (SX_SG_USER not set and no --sg-env file)")
 
 
+UPLOAD_TRIES = 3
+
+
+def upload_file(sg, job, path, tries=UPLOAD_TRIES, sleep=time.sleep):
+    """Upload ``path`` to the Version's movie field, retrying a dropped
+    connection (big uploads over a proxy fail half-way). Returns
+    (seconds, megabytes) of the successful try."""
+    megabytes = os.path.getsize(path) / 1048576.0
+    for attempt in range(1, tries + 1):
+        started = time.time()
+        try:
+            sg.upload("Version", job["version_id"], path, "sg_uploaded_movie")
+            return time.time() - started, megabytes
+        except Exception as exc:
+            if attempt == tries:
+                raise
+            log("%s: upload failed (%s), try %d of %d" % (job["shot"], exc, attempt + 1, tries))
+            sleep(5 * attempt)
+
+
 def upload(sg, job, mov, thumbnail):
-    sg.upload("Version", job["version_id"], mov, "sg_uploaded_movie")
+    """The proxy (small H.264) when the job has one, else the master, goes to
+    the Version's uploaded movie; sg_path_to_movie is always the master."""
+    send = job.get("proxy_mov")
+    if not send or not os.path.isfile(send):
+        send = mov
+    seconds, megabytes = upload_file(sg, job, send)
+    job["timing"] = dict(job.get("timing") or {}, upload_seconds=round(seconds, 1),
+                         upload_mb=round(megabytes, 1), uploaded=os.path.basename(send))
+    log("%s: uploaded %s, %.0f MB in %.0fs (%.1f MB/s)" % (
+        job["shot"], os.path.basename(send), megabytes, seconds, megabytes / max(seconds, 0.001)))
     data = {"sg_path_to_movie": mov}
     sg.update("Version", job["version_id"], data)
     if thumbnail:
@@ -852,6 +885,7 @@ def main(argv, nuke=None):
         save_job(path, job, state="rendering", error=None, started=time.strftime("%H:%M:%S"))
         started = time.time()
         mov, thumb, warnings = render(nuke, job)
+        job["timing"] = {"render_seconds": round(time.time() - started, 1)}
         log("%s: rendered in %.0fs" % (job["shot"], time.time() - started))
         if no_upload:
             save_job(path, job, state="rendered", warnings=warnings)
@@ -859,7 +893,8 @@ def main(argv, nuke=None):
         save_job(path, job, state="uploading", warnings=warnings)
         upload(connect(job, sg_env), job, mov, thumb)
         save_job(path, job, state="done", error=None)
-        log("%s: uploaded to Version %s" % (job["shot"], job["version_id"]))
+        log("%s: Version %s done (render %ss, upload %ss)" % (
+            job["shot"], job["version_id"], job["timing"].get("render_seconds"), job["timing"].get("upload_seconds")))
         return 0
     except Exception as exc:
         log("FAILED\n%s" % traceback.format_exc())

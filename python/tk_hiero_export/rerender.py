@@ -152,7 +152,7 @@ def plan(sg, project, config, shot_codes=None, sequence=None, changed_only=False
             cut_in=shot.get("sg_cut_in") if shot.get("sg_cut_in") is not None else first,
             cut_out=shot.get("sg_cut_out") if shot.get("sg_cut_out") is not None else last,
             mov=mov, mov_4k=fast_ingest.mov_4k_path(mov) if "4K" in formats else None, formats=formats,
-            codec=review.get("codec"), vendor=review.get("vendor"), vendor_logo=review.get("vendor_logo"),
+            codec=review.get("codec"), upload_proxy=review.get("upload_proxy"), vendor=review.get("vendor"), vendor_logo=review.get("vendor_logo"),
             media_color=review.get("media_color"), slate_nk=review.get("slate_nk"),
             show=review.get("show") or project.get("name"), project=project.get("name"),
             sequence=sequence_name, scope=fresh["SCOPE"] or old.get("scope"),

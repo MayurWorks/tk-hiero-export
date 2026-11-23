@@ -340,6 +340,7 @@ def review_settings(get_setting):
         "write_colorspace": get_setting("review_write_colorspace"),
         "slate_nk": get_setting("review_slate_nk") or None,
         "codec": get_setting("review_codec") or "prores4444",
+        "upload_proxy": get_setting("review_upload_proxy") or "h264",
         "formats": review_formats(get_setting("review_formats")),
         "vendor": get_setting("review_vendor") or None,
         "vendor_logo": get_setting("review_vendor_logo") or "",

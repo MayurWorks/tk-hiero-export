@@ -711,7 +711,7 @@ class FastIngest(object):
             cut_in=r.cut[0] if r.cut[0] is not None else first,
             cut_out=r.cut[1] if r.cut[1] is not None else last,
             mov=mov, mov_4k=mov_4k_path(mov) if "4K" in formats else None,
-            formats=formats, codec=review.get("codec"),
+            formats=formats, codec=review.get("codec"), upload_proxy=review.get("upload_proxy"),
             vendor=review.get("vendor"), vendor_logo=review.get("vendor_logo"),
             media_color=review.get("media_color"), slate_nk=review.get("slate_nk"),
             show=review.get("show") or self.project_name,

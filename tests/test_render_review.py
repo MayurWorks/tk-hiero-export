@@ -442,3 +442,123 @@ def test_env_file_login(rr, tmp_path):
     assert rr.read_env_file(str(env))["SHOTGRID_API_KEY"] == "k"
     with pytest.raises(RuntimeError):
         rr.connect({}, environ={})
+
+
+# ---- upload a small H.264 proxy, keep the ProRes master ------------------------------------
+def _proxy_job(tmp_path, **extra):
+    proxy = str(tmp_path / "ref" / "STRM_E6_1450_reference_p001_h264.mov")
+    return _job(tmp_path, proxy_mov=proxy, proxy_codec="h264", upload_proxy="h264", **extra)
+
+
+def test_proxy_is_written_in_the_same_pass_with_its_own_codec(rr, tmp_path):
+    nuke = FakeNuke()
+    path, job = _proxy_job(tmp_path)
+    rr.render(nuke, job)
+    master, proxy = nuke.toNode("ReviewWrite"), nuke.toNode("ReviewWriteProxy")
+    assert master["mov64_codec"].value() == "appr" and proxy["mov64_codec"].value() == "h264"
+    assert proxy.inputs[0] is nuke.toNode("SX_NETFLIX_SLATE")      # same slate and burn-ins
+    assert proxy["file"].value() == job["proxy_mov"] and os.path.isfile(job["proxy_mov"])
+    assert nuke.multiple == [["ReviewWrite", "ReviewWriteProxy"]]
+    nuke = FakeNuke()                                               # 4K: the proxy is HD
+    path, job = _proxy_job(tmp_path, formats=["HD", "4K"], mov_4k=str(tmp_path / "4K" / "x.mov"))
+    rr.render(nuke, job)
+    assert nuke.toNode("ReviewWriteProxy").inputs[0].name() == "ToHDMov"
+    assert nuke.multiple == [["ReviewWrite", "ReviewWrite4K", "ReviewWriteProxy"]]
+
+
+def test_no_proxy_write_without_a_proxy_and_stale_proxy_is_removed(rr, tmp_path):
+    nuke = FakeNuke()
+    path, job = _job(tmp_path)
+    rr.render(nuke, job)
+    assert nuke.toNode("ReviewWriteProxy") is None
+    path, job = _proxy_job(tmp_path)
+    os.makedirs(os.path.dirname(job["proxy_mov"]), exist_ok=True)
+    open(job["proxy_mov"], "wb").write(b"old")
+    nuke = FakeNuke(fail_execute=True)
+    with pytest.raises(Exception):
+        rr.render(nuke, job)
+    assert not os.path.exists(job["proxy_mov"])                    # an old proxy is never uploaded for a new render
+
+
+class _SG(object):
+    def __init__(self, fail=0):
+        self.calls, self.fail = [], fail
+
+    def upload(self, *a):
+        if self.fail:
+            self.fail -= 1
+            raise IOError("connection reset")
+        self.calls.append(("upload",) + a)
+
+    def update(self, *a):
+        self.calls.append(("update",) + a)
+
+    def upload_thumbnail(self, *a):
+        pass
+
+    def find_one(self, *a):
+        return {"image": True}
+
+
+def test_the_proxy_is_uploaded_and_the_master_is_the_path_to_movie(rr, tmp_path, monkeypatch):
+    sg = _SG()
+    monkeypatch.setattr(rr, "connect", lambda job, sg_env=None: sg)
+    path, job = _proxy_job(tmp_path)
+    assert rr.main([path], nuke=FakeNuke()) == 0
+    assert sg.calls[0] == ("upload", "Version", 11, job["proxy_mov"], "sg_uploaded_movie")
+    assert ("update", "Version", 11, {"sg_path_to_movie": job["mov"]}) in sg.calls
+    done = rr.read_job(path)
+    assert done["state"] == "done" and done["timing"]["uploaded"] == os.path.basename(job["proxy_mov"])
+    assert set(done["timing"]) >= {"render_seconds", "upload_seconds", "upload_mb"}
+
+
+def test_without_a_proxy_or_when_it_is_missing_the_master_is_uploaded(rr, tmp_path, monkeypatch):
+    sg = _SG()
+    monkeypatch.setattr(rr, "connect", lambda job, sg_env=None: sg)
+    path, job = _job(tmp_path)
+    assert rr.main([path], nuke=FakeNuke()) == 0
+    assert sg.calls[0][3] == job["mov"]
+    sg.calls[:] = []
+    path, job = _proxy_job(tmp_path)
+    monkeypatch.setattr(rr.os.path, "isfile", lambda p: not p.endswith("_h264.mov") and os.path.exists(p))
+    mov = job["mov"]
+    os.makedirs(os.path.dirname(mov), exist_ok=True)
+    open(mov, "wb").write(b"x")
+    rr.upload(sg, job, mov, None)
+    assert sg.calls[0][3] == mov
+
+
+def test_a_dropped_upload_is_retried_then_reported(rr, tmp_path, monkeypatch):
+    waits = []
+    f = tmp_path / "a.mov"
+    f.write_bytes(b"x" * 2048)
+    job = {"shot": "S", "version_id": 1}
+    sg = _SG(fail=2)
+    seconds, mb = rr.upload_file(sg, job, str(f), sleep=waits.append)
+    assert len(sg.calls) == 1 and waits == [5, 10] and mb > 0
+    sg = _SG(fail=3)
+    with pytest.raises(IOError):
+        rr.upload_file(sg, job, str(f), sleep=waits.append)
+    assert sg.calls == []
+
+
+def test_make_job_decides_the_proxy(tmp_path):
+    import sys
+    sys.path.insert(0, PKG)
+    import review_job
+    base = dict(version_id=1, shot_id=2, shot="S", version_code="S", plate="/p/S.####.exr", first=1001,
+                last=1010, cut_in=1001, cut_out=1010, mov=str(tmp_path / "mov" / "HD" / "S.mov"))
+    job = review_job.make_job(**base)                                         # default: H.264 proxy
+    assert job["proxy_mov"] == str(tmp_path / "mov" / "HD" / "S_h264.mov") and job["proxy_codec"] == "h264"
+    for off in ("none", "OFF", "false"):
+        assert review_job.make_job(upload_proxy=off, **base)["proxy_mov"] is None
+    assert review_job.make_job(codec="h264", **base)["proxy_mov"] is None     # master is already small
+    assert review_job.make_job(template_nk="/x.nk", **base)["proxy_mov"] is None
+
+
+def test_upload_proxy_setting_reaches_the_job_settings():
+    import sys
+    sys.path.insert(0, PKG)
+    import ingest_service
+    assert ingest_service.review_settings({"review_upload_proxy": "none"}.get)["upload_proxy"] == "none"
+    assert ingest_service.review_settings({}.get)["upload_proxy"] == "h264"      # the default

@@ -56,12 +56,30 @@ def slate_fields(job, extra=None):
     return dict((k, "" if v is None else str(v)) for k, v in fields.items())
 
 
+NO_PROXY = ("none", "off", "no", "false", "0")
+
+
+def proxy_job_fields(job):
+    """The small H.264 file that is uploaded to the Version instead of the
+    ProRes master (ProRes 4444 is hundreds of MB per shot, and ShotGrid
+    transcodes whatever it gets for the web anyway). ``upload_proxy`` is the
+    proxy's codec ("h264", the default) or "none" to upload the master. No
+    proxy when the master is already that codec or the studio's own slate .nk
+    writes the MOV."""
+    wanted = str(job.get("upload_proxy") or "h264").strip().lower()
+    master = str(job.get("codec") or "prores4444").strip().lower()
+    if wanted in NO_PROXY or wanted == master or job.get("template_nk"):
+        return {"upload_proxy": "none", "proxy_mov": None, "proxy_codec": None}
+    return {"upload_proxy": wanted, "proxy_codec": wanted,
+            "proxy_mov": os.path.splitext(job["mov"])[0] + "_h264.mov"}
+
+
 def make_job(extra=None, **fields):
     """A job dict. Required: version_id, shot_id, shot, version_code, plate,
     first, last, cut_in, cut_out, mov. Optional: project, sequence, scope,
     submitting_for, artist, handles, width, height, fps, ocio_config,
     read_colorspace, write_colorspace, status, thumbnail, template_nk, core,
-    burnins, mov_4k, formats, codec, vendor, vendor_logo, media_color,
+    burnins, mov_4k, formats, codec, upload_proxy, vendor, vendor_logo, media_color,
     slate_nk, show. ``extra``: shot-sheet columns for the slate."""
     missing = [k for k in REQUIRED if fields.get(k) is None]
     if missing:
@@ -69,6 +87,7 @@ def make_job(extra=None, **fields):
     job = dict(fields)
     job.setdefault("thumbnail", os.path.splitext(job["mov"])[0] + "_thumb.jpg")
     job.setdefault("burnins", True)
+    job.update(proxy_job_fields(job))
     job["slate_frame"] = job["first"] - 1
     job["slate"] = slate_fields(job, extra)
     job["state"] = "queued"

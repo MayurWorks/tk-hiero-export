@@ -176,9 +176,10 @@ def check_paths(report, session, shot_code=None):
 def check_settings(report, session):
     get = session.get_setting
     copy = get("ingest_copy_plates", True)
-    report.add(INFO, "settings", "plates %s; review MOVs rendered on: %s; codec %s; formats %s" % (
+    report.add(INFO, "settings", "plates %s; review MOVs rendered on: %s; codec %s (uploaded: %s); formats %s" % (
         "copied into the project" if copy is not False else "registered in place",
-        get("review_render_on") or "auto", get("review_codec") or "?", get("review_formats") or "?"))
+        get("review_render_on") or "auto", get("review_codec") or "?",
+        get("review_upload_proxy") or "h264", get("review_formats") or "?"))
     for setting, what, needed in (("review_slate_nk", "Netflix slate .nk", False),
                                   ("review_vendor_logo", "vendor logo", False)):
         path = get(setting)
