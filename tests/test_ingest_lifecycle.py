@@ -223,3 +223,21 @@ def test_health_names_the_old_plate_template():
     app = HealthApp()
     app.get_template = lambda name: Old() if name == "template_copy_path" else object()
     assert any("old p<version> plate template" in p for p in ingest.health_problems(app))
+
+
+def test_old_review_mov_template_becomes_mov_hd_shot_in_the_preset():
+    class Old(object):
+        keys = {"version": 1}
+        definition = "x/p{version}/ref/y.mov"
+
+    class New(object):
+        keys = {"Shot": 1}
+        definition = "Projects/Plates/{Sequence}/{Shot}/mov/HD/{Shot}.mov"
+
+    app = HealthApp()
+    app.get_template = lambda name: Old()
+    app.log_warning = lambda m: None
+    assert ingest.plate_mov_hiero(app, "Projects/Plates/{sequence}/{shot}/p{tk_version}/ref/z.mov") == ingest.SHOT_MOV_HIERO
+    assert any("old p<version> review MOV" in p for p in ingest.health_problems(app))
+    app.get_template = lambda name: New()
+    assert ingest.plate_mov_hiero(app, "translated") == "translated"

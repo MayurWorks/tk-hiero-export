@@ -289,6 +289,7 @@ class HieroExport(Application):
         plate_hiero_str = self.execute_hook(
             "hook_translate_template", template=plate_template, output_type="plate"
         )
+        plate_hiero_str = slatex_ingest.plate_mov_hiero(self, plate_hiero_str)
         self.log_debug("Translated %s --> %s" % (plate_template, plate_hiero_str))
 
         script_hiero_str = self.execute_hook(

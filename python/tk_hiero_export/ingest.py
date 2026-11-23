@@ -637,6 +637,25 @@ def copy_template(app):
     return service.copy_template(app.get_template, getattr(app.sgtk, "templates", None), app.log_warning)
 
 
+# the review MOV of the shot-named layout, as a Hiero export string
+SHOT_MOV_HIERO = "Projects/Plates/{sequence}/{shot}/mov/HD/{shot}.mov"
+
+
+def plate_mov_hiero(app, translated):
+    """The Hiero export string of the review MOV: ``translated`` from
+    template_plate_path, except that the old p<version> one
+    (.../p001/ref/..._reference_p001.mov) becomes <Shot>/mov/HD/<Shot>.mov."""
+    try:
+        old = service._versioned(app.get_template("template_plate_path"))
+    except Exception:
+        old = False
+    if old:
+        app.log_warning("template_plate_path is the old p<version> review MOV template; using %s. "
+                        "Point the Pipeline Configuration at the current config commit." % SHOT_MOV_HIERO)
+        return SHOT_MOV_HIERO
+    return translated
+
+
 def health_problems(app, plate_exporter_error=None):
     """Everything that would make the ingest misbehave, found at startup."""
     problems = []
@@ -651,6 +670,12 @@ def health_problems(app, plate_exporter_error=None):
         if service._versioned(app.get_template("template_copy_path")):
             problems.append("template_copy_path is the old p<version> plate template; plates go to shot_plate "
                             "(<Shot>.####.exr) anyway, but the configuration should be updated")
+    except Exception:
+        pass
+    try:
+        if service._versioned(app.get_template("template_plate_path")):
+            problems.append("template_plate_path is the old p<version> review MOV template; the MOV goes to "
+                            "mov/HD/<Shot>.mov anyway, but the configuration should be updated")
     except Exception:
         pass
     mode = (app.get_setting("ingest_gate_mode") or "").strip().lower()
