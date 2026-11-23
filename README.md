@@ -100,6 +100,9 @@ The columns the ingest reads (Shot, plate path, Sequence, Status, Handles, Cutâ€
 ## Faster MOV upload
 A ProRes 4444 12-bit review MOV is hundreds of MB per shot, and ShotGrid transcodes whatever it receives for the web anyway. The review render therefore writes a second, small H.264 file (`<Shot>_h264.mov`, same slate and burn-ins) in the same Nuke pass, and uploads that to the Version; the ProRes master stays in `mov/HD/` and is the Version's Path to Movie. A dropped upload is retried (3 tries). The job file and the log carry `render_seconds`, `upload_seconds`, `upload_mb` and MB/s, so the slow part is measured, not guessed. `review_upload_proxy: none` uploads the master as before; no proxy is made when `review_codec` is already h264 or a studio slate `.nk` writes the MOV. Applies to the fast ingest, Re-render MOVs and Send to Review from Nuke.
 
+## The first Nuke script's colour
+Hiero writes its own project's colour settings (usually nuke-default) into the Root of the starter script. The ingest now writes the project's OCIO config instead (`sg_color_pipeline` Shot > Project; aces_1.2 unless the project is `rec709_sdr`), drops the nuke-default LUT knobs so Nuke uses the config's defaults, and removes `linear` / `sRGB` colourspaces from float Reads (tk-nuke-projectsettings sets the plate colourspace on open). See `nuke_script_color.py`.
+
 ## Frame numbering the panel understands
 `name.1001.exr`, `name_1001.exr` and `name-1001.exr` are all the same kind of sequence (a picked frame, a folder, `name_####.exr`, `name_%04d.exr`, a shot-sheet Plate column). Whatever the source numbering, the ingested plate is `<Shot>.####.exr` and its PublishedFile is named without the frame token. For the Hiero export path the clip is loaded with the `####` pattern, then `%04d`, then the first frame, and the first form that reads every frame is used; if none does, the row says which forms were tried.
 

@@ -302,6 +302,24 @@ class ShotgunNukeShotExporter(
         else:
             return False
 
+    def _set_script_colour(self, script):
+        """The script's Root on the project's OCIO config (aces_1.2 for an
+        ACES project), not the Hiero project's (usually nuke-default). See
+        nuke_script_color.py. Never stops the export."""
+        try:
+            from . import nuke_script_color as colour
+
+            try:
+                shot_code = self.shotName()
+            except Exception:
+                shot_code = None
+            key = colour.lookup_pipeline(self.app.shotgun, self.app.context.project, shot_code)
+            key, preset = colour.preset_for(key)
+            for line in colour.apply(script.getNodes(), preset):
+                self.app.log_debug("Nuke script colour (%s): %s" % (key, line))
+        except Exception as exc:
+            self.app.log_warning("Nuke script colour not set: %s" % exc)
+
     def _beforeNukeScriptWrite(self, script):
         """
         Add ShotGridWriteNodePlaceholder Metadata nodes for tk-nuke-writenode to
@@ -310,6 +328,7 @@ class ShotgunNukeShotExporter(
         Also add createTemplatePlaceholder nodes to activate the conversion progress to a custom template.
         """
         FnNukeShotExporter.NukeShotExporter._beforeNukeScriptWrite(self, script)
+        self._set_script_colour(script)
 
         # As the default script from Nuke Studio 11 > has a viewer node as the last node, it means that we
         # can't simply relying on our write nodes being linked up at the end. Instead we need to manually modify
