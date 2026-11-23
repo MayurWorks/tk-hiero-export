@@ -135,13 +135,20 @@ def _fake_hiero(monkeypatch, tag_fails_for=()):
     return removed
 
 
+def _seq85(hash_pattern):
+    """A plate sequence of 85 frames (what the fake Clip's duration() reports)."""
+    return types.SimpleNamespace(hash_pattern=hash_pattern, pattern=hash_pattern.replace("####", "%04d"),
+                                 first=1001, last=1085, first_path=hash_pattern.replace("####", "1001"),
+                                 media_sources=[hash_pattern])
+
+
 def test_build_sequences_tags_clips_and_drops_untaggable_ones(mods, monkeypatch):
     removed = _fake_hiero(monkeypatch, tag_fails_for=("STRM_E1_9998",))
     tl = importlib.import_module("tkhe_opt.ingest_timeline")
     good = _item(mods, shot_status="ip", template="Comp")
     bad = _item(mods, shot="STRM_E1_9998", shot_status="ip")
     for it in (good, bad):
-        it.sequence = types.SimpleNamespace(hash_pattern="/p/%s.####.exr" % it.shot_code)
+        it.sequence = _seq85("/p/%s.####.exr" % it.shot_code)
     sequences, failed = tl.build_sequences([good, bad])
     assert len(sequences) == 1
     assert [(i.shot_code, why) for i, why in failed] == [("STRM_E1_9998", "tag refused")]
@@ -220,7 +227,7 @@ def test_timeline_tags_in_place(mods, monkeypatch):
     _fake_hiero(monkeypatch)
     tl = importlib.import_module("tkhe_opt.ingest_timeline")
     it = _item(mods)
-    it.sequence = types.SimpleNamespace(hash_pattern="/p/x.####.exr")
+    it.sequence = _seq85("/p/x.####.exr")
     sequences, failed = tl.build_sequences([it], in_place=True)
     assert not failed
 

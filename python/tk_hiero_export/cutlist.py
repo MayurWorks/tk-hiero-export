@@ -472,7 +472,7 @@ class ShotMatcher(object):
         for text in texts:
             if not text:
                 continue
-            stem = re.sub(r"[.#%_]*\d*[#%]*d?\.(exr|dpx|mov|mxf|tif|tiff|jpg|png)$", "", text,
+            stem = re.sub(r"[.#%_-]*\d*[#%]*d?\.(exr|dpx|mov|mxf|tif|tiff|jpg|png)$", "", text,
                           flags=re.IGNORECASE)
             for candidate in (stem, ingest_naming.shot_code(stem, self.strip_suffix)):
                 lowered = candidate.lower()

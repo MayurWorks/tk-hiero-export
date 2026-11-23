@@ -58,6 +58,34 @@ def _tag(track_item, names):
         track_item.addTag(hiero.core.Tag(name))
 
 
+def _read_clip(sequence, log=None):
+    """A Hiero Clip with every frame of ``sequence``, whatever separates the
+    name from the frame number (name.1001.exr, name_1001.exr). The #### pattern
+    is tried first, then %04d, then the first frame; the first form whose
+    duration is the whole sequence wins. Returns (clip, duration)."""
+    import hiero.core
+
+    wanted = sequence.last - sequence.first + 1
+    best, tried = None, []
+    for source in sequence.media_sources:
+        try:
+            clip = hiero.core.Clip(hiero.core.MediaSource(source))
+            duration = int(clip.duration())
+        except Exception as exc:
+            tried.append("%s (%s)" % (source, exc))
+            continue
+        if duration == wanted:
+            return clip, duration
+        tried.append("%s (%d of %d frames)" % (source, duration, wanted))
+        if best is None or duration > best[1]:
+            best = (clip, duration)
+    if best is not None and best[1] >= 1:
+        if log:
+            log("Hiero read %d of %d frames of %s; tried: %s" % (best[1], wanted, sequence.pattern, "; ".join(tried)))
+        return best
+    raise ValueError("Hiero read no frames from %s; tried: %s" % (sequence.hash_pattern, "; ".join(tried)))
+
+
 def build_sequences(items, logger=None, in_place=False):
     """
     Build the timelines for ``items`` (ingest_plan.PlanItem, already checked).
@@ -86,11 +114,8 @@ def build_sequences(items, logger=None, in_place=False):
         position, placed = 0, 0
         for item in group:
             try:
-                clip = hiero.core.Clip(hiero.core.MediaSource(item.sequence.hash_pattern))
+                clip, duration = _read_clip(item.sequence, log)
                 clip.setName(item.shot_code)
-                duration = int(clip.duration())
-                if duration < 1:
-                    raise ValueError("Hiero read no frames from %s" % item.sequence.hash_pattern)
                 if placed == 0:
                     for setter, getter in (("setFormat", "format"), ("setFramerate", "framerate")):
                         try:

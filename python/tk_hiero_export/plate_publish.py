@@ -89,7 +89,7 @@ def sequence_dirname(path):
     return os.path.dirname(path.replace("\\", "/"))
 
 
-_FRAME_TOKEN = re.compile(r"[._](%0\d+d|#+|@+|\$F\d*)(?=\.)")
+_FRAME_TOKEN = re.compile(r"[._-](%0\d+d|#+|@+|\$F\d*)(?=\.)")
 _VERSION_TOKEN = re.compile(r"[._-][pv]\d+(?=[._-]|$)", re.IGNORECASE)
 
 

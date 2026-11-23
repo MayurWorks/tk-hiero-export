@@ -11,7 +11,7 @@ import os
 import re
 
 _FRAME_FILE = re.compile(
-    r"^(?P<head>.+?)(?P<sep>[._])(?P<frame>\d+)\.(?P<ext>exr)$", re.IGNORECASE
+    r"^(?P<head>.+?)(?P<sep>[._-])(?P<frame>\d+)\.(?P<ext>exr)$", re.IGNORECASE
 )
 _PLACEHOLDER = re.compile(r"%0?(\d*)d|#+|@+")
 
@@ -22,7 +22,7 @@ class PlateSequence(object):
     def __init__(self, directory, head, sep, padding, ext, frames):
         self.directory = directory.replace("\\", "/")
         self.head = head          # file name up to the frame separator
-        self.sep = sep            # "." or "_"
+        self.sep = sep            # "." or "_" (or "-") between name and frame number
         self.padding = padding
         self.ext = ext
         self.frames = sorted(set(frames))
@@ -59,6 +59,14 @@ class PlateSequence(object):
 
     def path_for(self, frame):
         return self.pattern % frame
+
+    @property
+    def media_sources(self):
+        """The ways to hand this sequence to Hiero, best first. Hiero reads a
+        ``name.####.exr`` pattern everywhere, but not every Hiero version
+        resolves ``name_####.exr`` from the pattern; a printf pattern or the
+        first frame (Hiero then finds the rest of the sequence itself) does."""
+        return [self.hash_pattern, self.pattern, self.first_path]
 
     @property
     def first_path(self):

@@ -97,6 +97,9 @@ The columns the ingest reads (Shot, plate path, Sequence, Status, Handles, Cutâ€
 - **Panel:** **Load shot sheetâ€¦** (or drop the file on the panel), check the rows, then ingest. Tick *Dry run (preview only)* first to see what would happen.
 - **Headless:** `sx-ingest run --project storm --sheet shots.xlsx [--dry-run]`.
 
+## Frame numbering the panel understands
+`name.1001.exr`, `name_1001.exr` and `name-1001.exr` are all the same kind of sequence (a picked frame, a folder, `name_####.exr`, `name_%04d.exr`, a shot-sheet Plate column). Whatever the source numbering, the ingested plate is `<Shot>.####.exr` and its PublishedFile is named without the frame token. For the Hiero export path the clip is loaded with the `####` pattern, then `%04d`, then the first frame, and the first form that reads every frame is used; if none does, the row says which forms were tried.
+
 ## Where plates and review MOVs go
 
 Every ingest copies the plate into the project, named after the shot, whatever the client called it:
