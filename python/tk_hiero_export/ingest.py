@@ -24,11 +24,13 @@ try:
     from . import ingest_options as options_mod
     from . import ingest_session as sessions
     from . import plate_repair as repair
+    from . import ingest_service as service
 except ImportError:  # unit tests load the files directly
     import ingest_checks as checks
     import ingest_options as options_mod
     import ingest_session as sessions
     import plate_repair as repair
+    import ingest_service as service
 
 _GATE_MODES = ("off", "warn", "block")
 
@@ -629,6 +631,12 @@ def repair_plates(app):
 # --------------------------------------------------------------------------
 # startup self-check
 # --------------------------------------------------------------------------
+def copy_template(app):
+    """The plate copy template of ``app``: template_copy_path, with the old
+    p<version> one swapped for shot_plate (<Shot>.####.exr)."""
+    return service.copy_template(app.get_template, getattr(app.sgtk, "templates", None), app.log_warning)
+
+
 def health_problems(app, plate_exporter_error=None):
     """Everything that would make the ingest misbehave, found at startup."""
     problems = []
@@ -639,6 +647,12 @@ def health_problems(app, plate_exporter_error=None):
             app.get_template(setting)
         except Exception as exc:
             problems.append("template for %s is missing or invalid (%s)" % (setting, exc))
+    try:
+        if service._versioned(app.get_template("template_copy_path")):
+            problems.append("template_copy_path is the old p<version> plate template; plates go to shot_plate "
+                            "(<Shot>.####.exr) anyway, but the configuration should be updated")
+    except Exception:
+        pass
     mode = (app.get_setting("ingest_gate_mode") or "").strip().lower()
     if mode not in _GATE_MODES:
         problems.append("ingest_gate_mode '%s' is not off/warn/block" % mode)

@@ -640,3 +640,33 @@ def test_dry_run_says_where_each_plate_goes(mods, tmp_path):
 def test_4k_mov_path_sits_next_to_the_hd_one(mods):
     assert mods.fast.mov_4k_path("/p/X/mov/HD/X.mov") == "/p/X/mov/4K/X.mov"
     assert mods.fast.mov_4k_path("/p/X/ref/X.mov") == "/p/X/ref/X_4K.mov"
+
+
+# ---- the plate name never depends on the config commit ---------------------------------
+class _Versioned(object):
+    definition = "Projects/Plates/{Sequence}/{Shot}/p{version}/{fileext}/{Projectcode}_sc{Sequence}_{Shot}_plate_p{version}.{SEQ}.{fileext}"
+    keys = {"version": object(), "Shot": object()}
+
+
+class _ShotNamed(object):
+    definition = "Projects/Plates/{Sequence}/{Shot}/{Shot}.{SEQ}.exr"
+    keys = {"Shot": object()}
+
+
+def test_old_p_version_template_is_swapped_for_shot_plate_everywhere():
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "python", "tk_hiero_export")))
+    import ingest_service as svc
+    old, new, said = _Versioned(), _ShotNamed(), []
+    templates = {"shot_plate": new}
+    # the preset / Hiero export path and the fast ingest both go through copy_template
+    assert svc.copy_template(lambda n: old, templates, said.append) is new
+    assert said and "old versioned plate template" in said[0] and "shot_plate" in said[0]
+    assert svc.plate_template(lambda n: old, svc.ingest_options.RunOptions(in_place=False)
+                              if hasattr(svc, "ingest_options") else types.SimpleNamespace(in_place=False),
+                              templates) is new
+    # a current config is left alone and nothing is said
+    said[:] = []
+    assert svc.copy_template(lambda n: new, templates, said.append) is new and not said
+    # nothing to swap to: the configured one is kept (the doctor reports it)
+    assert svc.copy_template(lambda n: old, {}, said.append) is old
+    assert svc.copy_template(lambda n: old, None, said.append) is old

@@ -268,6 +268,13 @@ class HieroExport(Application):
         if overwrite or name not in localpresets:
             self.install_ingest_preset()
 
+    def copy_template(self):
+        """The template plates are copied to: ``template_copy_path``, but the
+        old p<version> plate template (``p001/exr/str_scEP_1_<Shot>_plate_p001
+        .####.exr``) is swapped for ``shot_plate`` (``<Shot>.####.exr``), so
+        the plate name never changes."""
+        return slatex_ingest.copy_template(self)
+
     def ingest_preset_paths(self):
         """
         The (script, plate MOV, plate copy) export paths of the ingest preset,
@@ -276,7 +283,7 @@ class HieroExport(Application):
         """
         plate_template = self.get_template("template_plate_path")
         script_template = self.get_template("template_nuke_script_path")
-        copy_template = self.get_template("template_copy_path")
+        copy_template = self.copy_template()
 
         # call the hook to translate them into hiero paths, using hiero keywords
         plate_hiero_str = self.execute_hook(

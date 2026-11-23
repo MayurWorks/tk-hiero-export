@@ -253,6 +253,23 @@ def _versioned(template):
     return "version" in (getattr(template, "keys", None) or {})
 
 
+def copy_template(get_template, templates=None, warn=None):
+    """The configured plate template, with the old p<version> one swapped for
+    shot_plate (<Shot>.####.exr) from ``templates`` (tk.templates), so plate
+    names never depend on which configuration commit a project runs. ``warn``
+    is told when the swap happens."""
+    template = get_template("template_copy_path")
+    if (template is None or _versioned(template)) and templates is not None:
+        current = templates.get("shot_plate")
+        if current is not None:
+            if template is not None and warn:
+                warn("template_copy_path is the old versioned plate template (%s); using shot_plate (%s). "
+                     "Point the Pipeline Configuration at the current config commit."
+                     % (getattr(template, "definition", template), getattr(current, "definition", current)))
+            return current
+    return template
+
+
 def plate_template(get_template, options, templates=None):
     """The tk template plates are copied to, None when they stay in place.
     Raises when copying but template_copy_path gives no template. A
@@ -261,11 +278,9 @@ def plate_template(get_template, options, templates=None):
     if options.in_place:
         return None
     try:
-        template = get_template("template_copy_path")
+        template = copy_template(get_template, templates)
     except Exception as exc:
         raise ValueError("the plate template (template_copy_path) is not usable: %s" % exc)
-    if (template is None or _versioned(template)) and templates is not None:
-        template = templates.get("shot_plate") or template
     if template is None:
         raise ValueError("template_copy_path names no template, so plates cannot be copied "
                          "into the project (or tick Keep plates where they are)")

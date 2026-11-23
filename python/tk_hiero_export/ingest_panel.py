@@ -940,9 +940,10 @@ class IngestPanel(QtGui.QWidget):
         if options.fast:
             return ingest_service.plate_template(self._app.get_template, options,
                                                  self._tk_templates())
-        # the Hiero export copies to what template_copy_path says, nothing else
+        # the Hiero export copies to template_copy_path (the old p<version> one is swapped for shot_plate)
         return ingest_service.plate_template(self._app.get_template,
-                                             ingest_options.RunOptions(in_place=False))
+                                             ingest_options.RunOptions(in_place=False),
+                                             self._tk_templates())
 
     def _plate_checks(self, todo, options):
         """Plates already in the project. Fast ingest: a different plate there

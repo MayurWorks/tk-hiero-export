@@ -213,3 +213,13 @@ def test_health_catches_a_bad_regex():
     app = HealthApp()
     app._s["ingest_shot_pattern"] = "([unclosed"
     assert any("ingest_shot_pattern" in p for p in ingest.health_problems(app))
+
+
+def test_health_names_the_old_plate_template():
+    class Old(object):
+        keys = {"version": 1}
+        definition = "x/p{version}/y"
+
+    app = HealthApp()
+    app.get_template = lambda name: Old() if name == "template_copy_path" else object()
+    assert any("old p<version> plate template" in p for p in ingest.health_problems(app))
