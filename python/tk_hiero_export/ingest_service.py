@@ -316,6 +316,7 @@ def fast_config(get_setting, get_template, options, core=None, user=None, templa
         "replace_plates": bool(getattr(options, "replace_plates", False)),
         "start_frame": options.start_frame if copying else None,
         "copy_workers": get_setting("ingest_copy_workers") or 8,
+        "parallel_shots": get_setting("ingest_parallel_shots") or 3,
         "mov_template": mov_template(get_template),
         "default_template": get_setting("default_task_template") or None,
         "task_filter": task_filter,
@@ -389,9 +390,12 @@ def find_nuke(globs=NUKE_GLOBS):
     return sorted(found)[-1][1] if found else None
 
 
-def run_fast(items, sg, tk, sgtk_module, project, config, user=None, logger=None, progress=None):
+def run_fast(items, sg, tk, sgtk_module, project, config, user=None, logger=None, progress=None,
+             mov_sink=None):
+    """The fast ingest; ``mov_sink(job_path)`` gets each MOV job the moment it
+    is written (a review_dispatch Stream's ``add``)."""
     engine = fast_ingest.FastIngest(sg, tk, sgtk_module, project, config, user=user, logger=logger)
-    return engine.run(items, progress)
+    return engine.run(items, progress, mov_sink=mov_sink)
 
 
 def dispatch_movs(results, dispatch, log=None):

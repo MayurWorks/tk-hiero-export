@@ -206,6 +206,9 @@ def editorial_cut_fields(first, last, info):
     return out
 
 
+DEFAULT_PARALLEL_SHOTS = 3
+
+
 class Result(object):
     def __init__(self, item):
         self.item = item
@@ -221,6 +224,8 @@ class Result(object):
         self.plate = None         # the published plate (printf pattern)
         self.copied = None        # (frames, bytes, seconds) when copied
         self.replaced = None      # folder the previous plate was moved to
+        self.mov_started = False  # the MOV job was handed to the renderer during the run
+        self.timing = {}          # seconds per step (shot, version, copy, publish)
 
     def fail(self, message):
         self.ok, self.message = False, message
@@ -251,7 +256,9 @@ class FastIngest(object):
     """
 
     def __init__(self, sg, tk, sgtk_module, project, config, user=None, logger=None):
-        self.sg, self.tk, self.sgtk = sg, tk, sgtk_module
+        self._sg_main, self._owner = sg, threading.current_thread()
+        self._local = threading.local()
+        self.tk, self.sgtk = tk, sgtk_module
         self.project = {"type": "Project", "id": project["id"]}
         self.project_name = project.get("name") or ""
         self.config = config
@@ -260,6 +267,27 @@ class FastIngest(object):
         self._templates = {}
         self._schema = {}
         self._status = None
+
+    @property
+    def sg(self):
+        """The ShotGrid connection of the calling thread. A shotgun_api3
+        connection must not be shared between threads; tk-core's
+        ``tk.shotgun`` gives each thread its own."""
+        if threading.current_thread() is self._owner:
+            return self._sg_main
+        sg = getattr(self._local, "sg", None)
+        if sg is None:
+            try:
+                sg = self.tk.shotgun if hasattr(type(self.tk), "shotgun") else self._sg_main
+            except Exception:
+                sg = self._sg_main
+            self._local.sg = sg = sg or self._sg_main
+        return sg
+
+    def parallel_shots(self, count):
+        """How many shots are worked on at once (``parallel_shots``, 3)."""
+        wanted = int(self.config.get("parallel_shots") or DEFAULT_PARALLEL_SHOTS)
+        return max(1, min(wanted, count))
 
     # -- fields the site has ------------------------------------------------------------
     def _known(self, entity_type):
@@ -295,10 +323,21 @@ class FastIngest(object):
             getattr(self.logger, level)(message)
 
     # -- the run ------------------------------------------------------------------
-    def run(self, items, progress=None, status=None):
-        """[Result] in the order of ``items``. ``progress(result)`` is called as
-        each plate finishes, ``status(result, text)`` while one is copied.
-        Never raises for one bad plate."""
+    def run(self, items, progress=None, status=None, on_shots=None, mov_sink=None):
+        """[Result] in the order of ``items``.
+
+        Order of work, everything that does not depend on something else
+        runs at the same time:
+          1. Sequences and Shots, in batches (every later step needs them);
+             ``on_shots(results)`` is called then (the panel starts the Hiero
+             export of the comp scripts at this point).
+          2. ``parallel_shots`` shots at once, each: Version, then the review
+             MOV job, handed to ``mov_sink(job_path)`` at once so it renders
+             from the source frames WHILE the plate is copied; the copy; the
+             plate PublishedFile, linked to the Version.
+          3. The Cut.
+        ``progress(result)`` is called as each shot finishes, ``status(result,
+        text)`` while one is worked on. Never raises for one bad plate."""
         self._status = status
         results = [Result(i) for i in items]
         started = time.time()
@@ -309,17 +348,38 @@ class FastIngest(object):
             for r in results:
                 r.shot = None
                 r.fail("failed: Shot: %s" % exc)
+        if on_shots is not None:
+            try:
+                on_shots([r for r in results if r.shot is not None])
+            except Exception:
+                self._log("exception", "fast ingest: on_shots failed")
         live = self._folders([r for r in results if r.shot is not None])
         tasks = self._tasks([r.shot for r in live])
         existing = self._existing_versions(live)
-        for r in live:
+        for entity_type in ("Version", "PublishedFile"):  # fill the schema cache before the threads
+            self._known(entity_type)
+        workers = self.parallel_shots(len(live))
+        self._copy_workers = max(2, -(-int(self.config.get("copy_workers") or 8) // workers))
+
+        def one(r):
             try:
-                self._plate_and_version(r, tasks, existing)
+                self._plate_and_version(r, tasks, existing, mov_sink)
             except Exception as exc:
                 self._log("exception", "fast ingest failed for %s" % r.item.shot_code)
                 r.fail("failed: %s" % exc)
             if progress:
-                progress(r)
+                try:
+                    progress(r)
+                except Exception:
+                    pass
+
+        if workers > 1:
+            self._log("info", "fast ingest: %d shot(s), %d at a time" % (len(live), workers))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sx-ingest") as pool:
+                list(pool.map(one, live))
+        else:
+            for r in live:
+                one(r)
         if self.config.get("create_cut", True):
             self._cuts([r for r in results if r.ok])
         self._log("info", "fast ingest: %d of %d plate(s) in %.1fs" % (
@@ -568,36 +628,46 @@ class FastIngest(object):
             except Exception:
                 pass
 
-    def _copy_plate(self, r, context):
-        """Put the plate where the plate template says. False (and r failed)
-        when it cannot be."""
+    def _plan_copy(self, r, context):
+        """(source, frames, destination, state, frames already there) for the
+        copy, or None (and r failed) when the plate cannot go in. Nothing is
+        written."""
         it = r.item
         source, frames = frames_on_disk(it.sequence.pattern)
         if not frames:
             r.fail("failed: no frames on disk for %s" % it.sequence.pattern)
-            return False
+            return None
         destination = self._destination(context, r.shot, it)
         if destination is None:
             r.fail("failed: the plate template cannot be filled for %s" % it.shot_code)
+            return None
+        state, there = plate_state(source, destination, frames, self._range(it)[2])
+        if state == "different" and not self.config.get("replace_plates"):
+            r.fail("blocked: another plate is already at %s (%d frames) - tick Replace "
+                   "plates to move it to %s/ and copy this one" % (
+                       display_pattern(destination), len(there), OLD_FOLDER))
+            return None
+        return source, frames, destination, state, there
+
+    def _copy_plate(self, r, context, plan_=None):
+        """Put the plate where the plate template says. False (and r failed)
+        when it cannot be."""
+        plan_ = plan_ or self._plan_copy(r, context)
+        if plan_ is None:
             return False
-        offset = self._range(it)[2]
-        state, there = plate_state(source, destination, frames, offset)
+        source, frames, destination, state, there = plan_
+        it = r.item
         r.plate = destination
         if state in ("source", "same"):
             return True
         if state == "different":
-            if not self.config.get("replace_plates"):
-                r.fail("blocked: another plate is already at %s (%d frames) - tick Replace "
-                       "plates to move it to %s/ and copy this one" % (
-                           display_pattern(destination), len(there), OLD_FOLDER))
-                return False
             r.replaced = move_aside(destination, there)
             self._log("info", "fast ingest: previous plate of %s moved to %s" % (
                 it.shot_code, r.replaced))
         started = time.time()
         self._say(r, "copying plate: 0/%d frames" % len(frames))
-        size = copy_frames(source, destination, frames, offset,
-                           self.config.get("copy_workers") or 8,
+        size = copy_frames(source, destination, frames, self._range(it)[2],
+                           getattr(self, "_copy_workers", None) or self.config.get("copy_workers") or 8,
                            lambda n, total: self._say(r, "copying plate: %d/%d frames" % (n, total)))
         r.copied = (len(frames), size, time.time() - started)
         self._log("info", "fast ingest: %s copied to %s (%d frames, %s, %.0fs)" % (
@@ -617,27 +687,37 @@ class FastIngest(object):
                 except Exception as exc:
                     self._log("warning", "PublishedFile %s not annotated: %s" % (row["id"], exc))
 
-    def _plate_and_version(self, r, tasks, existing):
+    def _plate_and_version(self, r, tasks, existing, mov_sink=None):
         it, shot = r.item, r.shot
+        clock = time.time()
         context = self.tk.context_from_entity("Shot", shot["id"])
-        if self.copying():
-            if not self._copy_plate(r, context):
-                return r
-            pattern = r.plate
-        else:
-            pattern = r.plate = pp.to_printf_pattern(it.sequence.pattern)[0] or it.sequence.pattern
-        number, _ = self._plate_version(shot, pattern, replaced=bool(r.replaced))
-        publish = pp.register_plate_publish(
-            self.sgtk, self.tk, self.sg, context, pattern, number,
-            self.config["plate_type"], logger=self.logger)
-        if not publish:
-            return r.fail("failed: plate not registered - missing, empty or no frames (see log)")
-        if r.replaced:
-            self._note_replaced(shot, pp.to_printf_pattern(pattern)[0], number, r.replaced)
+        first, last, offset = self._range(it)
 
+        # 1. where the plate goes; a blocked plate stops here, before any write
+        copy_plan = None
+        if self.copying():
+            copy_plan = self._plan_copy(r, context)
+            if copy_plan is None:
+                return r
+            source, _frames, pattern, state, _there = copy_plan
+            source = pp.to_printf_pattern(source)[0] or source
+            replacing = state == "different"
+        else:
+            pattern = source = pp.to_printf_pattern(it.sequence.pattern)[0] or it.sequence.pattern
+            replacing = False
+        r.plate = pattern
+        number, _ = self._plate_version(shot, pattern, replaced=replacing)
+        publish = None
+        if not self.copying():
+            # nothing to copy: register the plate first, so no Version is ever
+            # made for a plate that cannot be registered
+            publish = self._publish(r, context, pattern, number)
+            if publish is None:
+                return r
+
+        # 2. the Version (the plate PublishedFile is linked once it exists)
         mov = self._mov_path(context, shot, it, number)
         code = os.path.splitext(os.path.basename(mov))[0]
-        first, last = self._range(it)[:2]
         frames_data = {
             "sg_path_to_frames": pattern,
             "sg_first_frame": first,
@@ -645,13 +725,11 @@ class FastIngest(object):
             "frame_count": last - first + 1,
             "frame_range": "%d-%d" % (first, last),
         }
-
         version = existing.get((shot["id"], code))
-        if version is not None and r.replaced:
+        if version is not None and replacing:
             # same Version, new plate: new frames, new MOV
             try:
-                self.sg.update("Version", version["id"], self._only_known("Version", dict(
-                    frames_data, published_files=[{"type": "PublishedFile", "id": publish["id"]}])))
+                self.sg.update("Version", version["id"], self._only_known("Version", frames_data))
             except Exception as exc:
                 self._log("warning", "Version %s not updated for the new plate: %s" % (code, exc))
             version = dict(version, sg_uploaded_movie=None)
@@ -663,7 +741,6 @@ class FastIngest(object):
                 "description": "Plate ingest" + ("" if self.copying() else " (in place)"),
                 "sg_path_to_movie": mov,
                 "sg_movie_has_slate": True,
-                "published_files": [{"type": "PublishedFile", "id": publish["id"]}],
             }
             task = tasks.get(shot["id"])
             if task:
@@ -672,12 +749,50 @@ class FastIngest(object):
                 data["user"] = self.user
             data.update(frames_data)
             version = self.sg.create("Version", self._only_known("Version", data))
-            try:
-                self.sg.update("PublishedFile", publish["id"],
-                               {"version": {"type": "Version", "id": version["id"]}})
-            except Exception as exc:
-                self._log("warning", "plate %s not linked to its Version: %s" % (pattern, exc))
         r.version = version
+        r.timing["version"] = round(time.time() - clock, 1)
+
+        # 3. the MOV, rendering from the source frames while the plate is
+        # copied (the same frames; not when the copy renumbers them)
+        needs_mov = not version.get("sg_uploaded_movie")
+        if needs_mov and (offset == 0 or not self.copying()):
+            self._write_mov_job(r, version, code, mov, source, first, last, mov_sink,
+                                project_plate=pattern if source != pattern else None)
+
+        # 4. the plate copy
+        if self.copying():
+            clock = time.time()
+            try:
+                copied = self._copy_plate(r, context, copy_plan)
+            except Exception as exc:
+                self._log("exception", "fast ingest: copy of %s failed" % it.shot_code)
+                r.fail("failed: %s" % exc)
+                copied = False
+            if not copied:
+                if r.job:
+                    r.message += " (Version %s and its MOV were made from the source frames; " \
+                                 "run the ingest again to copy the plate)" % code
+                return r
+            r.timing["copy"] = round(time.time() - clock, 1)
+
+        # 5. the plate PublishedFile, linked both ways to the Version
+        clock = time.time()
+        if publish is None:
+            publish = self._publish(r, context, pattern, number)
+            if publish is None:
+                return r
+        try:
+            self.sg.update("Version", version["id"], self._only_known("Version", {
+                "published_files": [{"type": "PublishedFile", "id": publish["id"]}]}))
+            self.sg.update("PublishedFile", publish["id"],
+                           {"version": {"type": "Version", "id": version["id"]}})
+        except Exception as exc:
+            self._log("warning", "plate %s not linked to its Version: %s" % (pattern, exc))
+        r.timing["publish"] = round(time.time() - clock, 1)
+
+        # 6. a renumbered copy: the MOV is made from the copy, now it exists
+        if needs_mov and not r.job:
+            self._write_mov_job(r, version, code, mov, pattern, first, last, mov_sink)
 
         made = "created" if r.created else "matched"
         if r.cut_change:
@@ -686,10 +801,29 @@ class FastIngest(object):
         lost = ""
         if it.scope and getattr(self, "scope_lost", None):
             lost = " - Scope of Work NOT saved (Shot has no field %s)" % self.scope_lost
-        if version.get("sg_uploaded_movie"):
+        if not needs_mov:
             r.ok, r.message = True, "%s Shot, %s, Version %s has its MOV%s" % (made, plate, code, lost)
             return r
+        r.ok, r.message = True, "%s Shot, %s, Version %s%s" % (made, plate, code, lost)
+        return r
 
+    def _publish(self, r, context, pattern, number):
+        """The plate PublishedFile, or None (and r failed)."""
+        publish = pp.register_plate_publish(
+            self.sgtk, self.tk, self.sg, context, pattern, number,
+            self.config["plate_type"], logger=self.logger)
+        if not publish:
+            r.fail("failed: plate not registered - missing, empty or no frames (see log)")
+            return None
+        if r.replaced:
+            self._note_replaced(r.shot, pp.to_printf_pattern(pattern)[0], number, r.replaced)
+        return publish
+
+    def _write_mov_job(self, r, version, code, mov, plate, first, last, mov_sink, project_plate=None):
+        """Write the review MOV job of ``r`` and hand it to ``mov_sink``.
+        ``project_plate``: the plate's project path, read by the render if
+        ``plate`` (the source) is gone by the time it starts."""
+        it, shot = r.item, r.shot
         review = self.config.get("review") or {}
         header = it.header or {}
         scope_field = self.config.get("scope_field")
@@ -707,7 +841,7 @@ class FastIngest(object):
         job = review_job.make_job(
             extra=slate,
             version_id=version["id"], shot_id=shot["id"], shot=it.shot_code,
-            version_code=code, plate=pattern, first=first, last=last,
+            version_code=code, plate=plate, first=first, last=last,
             cut_in=r.cut[0] if r.cut[0] is not None else first,
             cut_out=r.cut[1] if r.cut[1] is not None else last,
             mov=mov, mov_4k=mov_4k_path(mov) if "4K" in formats else None,
@@ -731,9 +865,15 @@ class FastIngest(object):
             burnins=review.get("burnins", True),
             core=self.config.get("core"),
         )
+        if project_plate:
+            job["plate_project"] = project_plate
         r.job = review_job.write_job(job)
-        r.ok, r.message = True, "%s Shot, %s, Version %s%s" % (made, plate, code, lost)
-        return r
+        if mov_sink is not None:
+            try:
+                r.mov_started = bool(mov_sink(r.job))
+            except Exception as exc:
+                self._log("warning", "MOV of %s not handed to the renderer: %s" % (it.shot_code, exc))
+        return r.job
 
     def _plate_text(self, r):
         name = display_pattern(r.plate)

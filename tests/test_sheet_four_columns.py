@@ -18,7 +18,7 @@ if PKG not in sys.path:
     sys.path.insert(0, PKG)
 from exr_fixture import write_sequence  # noqa: E402
 from test_fast_ingest import FakeSG  # noqa: E402
-from test_headless_ingest import Session, cli  # noqa: E402,F401
+from test_headless_ingest import Session, cli, jobs_of  # noqa: E402,F401
 
 sheet_mod = importlib.import_module("ingest_sheet")
 plan_mod = importlib.import_module("ingest_plan")
@@ -167,7 +167,7 @@ def test_four_column_sheet_ingests_into_ep_3(cli, tmp_path, xlsx):  # noqa: F811
     versions = dict((v["code"], v) for v in sg.db["Version"])
     assert versions["STRM_E3_0216"]["sg_path_to_movie"].endswith(
         "/Plates/EP_3/STRM_E3_0216/mov/HD/STRM_E3_0216.mov")
-    jobs = [a for a in cli.started[0] if a.endswith(".job.json")]
+    jobs = jobs_of(cli.started[0])
     assert len(jobs) == 4
     for path in jobs:
         slate = json.load(open(path))["slate"]

@@ -877,6 +877,9 @@ class IngestPanel(QtGui.QWidget):
         if options.fast:
             self._start_fast(todo, options)
             return
+        if self._hybrid(options):
+            self._start_hybrid(todo, options)
+            return
         # the Hiero export's Shot updater writes Scope of Work / Description
         # (tag on the track item + this session's list, see ingest_options)
         texts = ingest_options.remember_shot_text(todo)
@@ -933,9 +936,20 @@ class IngestPanel(QtGui.QWidget):
     def _tk_templates(self):
         return getattr(self._app.sgtk, "templates", None)
 
+    def _hybrid(self, options):
+        """Fast ingest unticked and ingest_hiero_renders off: the Hiero export
+        makes the Shots' cut data, comp scripts and Cut, the parallel engine
+        the Versions, MOVs and plate copies - at the same time."""
+        if options.fast:
+            return False
+        try:
+            return not self._app.get_setting("ingest_hiero_renders")
+        except Exception:
+            return True
+
     def _plate_template(self, options):
         """The plate template copies go to (None in place); raises when unusable."""
-        if options.fast:
+        if options.fast or self._hybrid(options):
             return ingest_service.plate_template(self._app.get_template, options,
                                                  self._tk_templates())
         # the Hiero export copies to template_copy_path (the old p<version> one is swapped for shot_plate)
@@ -960,8 +974,9 @@ class IngestPanel(QtGui.QWidget):
             self._say("cannot copy plates: %s" % exc)
             return [], []
         runnable, move = [], []
+        engine_copies = options.fast or self._hybrid(options)
         for it in todo:
-            if options.fast:
+            if engine_copies:
                 text, stop = fast_ingest.plate_plan(it, template, options)
                 if stop:
                     self._results[id(it)] = "blocked: " + text
@@ -1024,21 +1039,61 @@ class IngestPanel(QtGui.QWidget):
             "project": (app.context.project or {}).get("name"),
         }
 
-    def _start_fast(self, todo, options):
-        """Shots, plates, Versions and Cuts in a background thread (the panel
-        stays live), then the MOV jobs are handed to Deadline or the local
-        worker. _poll_fast shows the progress."""
+    def _start_hybrid(self, todo, options):
+        """Hiero export path, in parallel: the timelines are built here (main
+        thread), the engine makes the Shots, then - at the same time - the
+        Hiero export (Shot updater, comp scripts, Cut; started by _poll_fast
+        on the main thread once the Shots exist, so it never creates a
+        duplicate) and the engine's Versions, MOVs and plate copies."""
+        ingest_options.remember_shot_text(todo)
+        try:
+            sequences, failed = ingest_timeline.build_sequences(todo, self._say)
+        except Exception as exc:
+            sequences, failed = [], [(it, str(exc)) for it in todo]
+        for it, why in failed:
+            self._results[id(it)] = "failed: timeline: %s" % why
+        todo = [i for i in todo if i not in [f[0] for f in failed]]
+        if not todo or not sequences:
+            self._refresh()
+            self._say("no timeline could be built")
+            return
+        self._start_fast(todo, options, hiero_sequences=sequences)
+
+    def _start_hiero_scripts(self, state):
+        """Main thread: the Hiero export without its MOV / plate-copy tasks."""
+        state["hiero_started"] = True
+        try:
+            started = ingest.run_ingest(self._app, state["hiero"], self._todo, state["options"],
+                                        scripts_only=True)
+        except Exception as exc:
+            self._app.log_exception("Hiero export did not start")
+            started = False
+            state["hiero_error"] = str(exc)
+        self._say("Hiero export (Shots, comp scripts, Cut) %s; Versions, MOVs and plates run "
+                  "alongside" % ("started" if started else "did NOT start - see the log"))
+
+    def _start_fast(self, todo, options, hiero_sequences=None):
+        """Shots, then several shots at once (Version, MOV, plate copy,
+        PublishedFile) in a background thread (the panel stays live); each
+        MOV job goes to Deadline or the local worker the moment it is written.
+        With ``hiero_sequences`` the Hiero export of the comp scripts starts
+        as soon as the Shots exist. _poll_fast shows the progress."""
         self._running = True
         self._go.setEnabled(False)
         self._todo = todo
-        self._fast = {"done": False, "jobs": {}, "message": None, "started": time.time()}
+        self._fast = {"done": False, "jobs": {}, "message": None, "started": time.time(),
+                      "hiero": hiero_sequences, "options": options, "shots_ready": False,
+                      "hiero_started": False}
         self._progress.setRange(0, len(todo))
         self._progress.setValue(0)
         for it in todo:
             self._results[id(it)] = "queued"
         try:
             user, config = self._fast_config(options)
+            if hiero_sequences:
+                config["create_cut"] = False  # the Hiero export makes the Cut, in timeline order
             dispatch = review_dispatch.Dispatch(self._dispatch_settings(), log=self._app.log_info)
+            stream = dispatch.stream()
         except Exception as exc:
             self._app.log_exception("Fast ingest could not start")
             for it in todo:
@@ -1056,18 +1111,26 @@ class IngestPanel(QtGui.QWidget):
 
                 def progress(result):
                     self._results[id(result.item)] = ("ok: " if result.ok else "") + result.message
+                    if result.job:  # its MOV may already be rendering: show it
+                        state["jobs"][id(result.item)] = result.job
 
                 def status(result, text):
                     self._results[id(result.item)] = text
 
-                results = engine.run(todo, progress, status)
+                def shots_ready(_results):
+                    state["shots_ready"] = True
+
+                def mov_sink(job_path):
+                    return stream.add(job_path)
+
+                results = engine.run(todo, progress, status, on_shots=shots_ready, mov_sink=mov_sink)
                 for r in results:
                     self._results[id(r.item)] = ("ok: " if r.ok else "") + r.message
                     if r.job:
                         state["jobs"][id(r.item)] = r.job
-                where, message = dispatch.run(list(state["jobs"].values()), review_job.read_job)
+                where, message = stream.close()
                 state["message"] = message
-                self._mov_log = getattr(dispatch, "last_log", None)
+                self._mov_log = getattr(stream, "last_log", None) or getattr(dispatch, "last_log", None)
                 app.log_info("Fast ingest: %s" % message)
                 try:
                     folder = os.path.join(dispatch.s.get("log_folder") or os.path.expanduser("~"),
@@ -1099,6 +1162,8 @@ class IngestPanel(QtGui.QWidget):
 
     def _poll_fast(self):
         state = self._fast
+        if state.get("hiero") and state.get("shots_ready") and not state.get("hiero_started"):
+            self._start_hiero_scripts(state)
         finished_rows = 0
         for it in self._todo:
             text = self._results.get(id(it), "")

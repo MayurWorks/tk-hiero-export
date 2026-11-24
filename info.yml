@@ -57,8 +57,28 @@ configuration:
 
     ingest_copy_workers:
         type: int
-        description: Frames copied at once per plate.
+        description: Frames copied at once in all (shared by the shots worked on at the same
+                     time, at least 2 each).
         default_value: 8
+
+    ingest_parallel_shots:
+        type: int
+        description: Shots ingested at the same time after the Shots exist in ShotGrid
+                     (Version, MOV job, plate copy, PublishedFile per shot). Each shot's MOV
+                     is handed to the renderer as soon as its Version exists and renders
+                     from the source frames while the plate is copied. 1 = one shot after
+                     the other.
+        default_value: 3
+
+    ingest_hiero_renders:
+        type: bool
+        description: With Fast ingest unticked, let the Hiero export itself transcode the
+                     review MOV (ShotgunTranscodeExporter) and copy the plates
+                     (ShotgunCopyPlateExporter), one task after the other as before. Off
+                     (default) the Hiero export only updates the Shots, writes the comp
+                     scripts and the Cut, while the panel's parallel engine makes the
+                     Versions, MOVs (Netflix slate) and plate copies at the same time.
+        default_value: false
 
     review_render_on:
         type: str

@@ -221,6 +221,23 @@ def nuke_pattern(pattern):
     return pattern
 
 
+def readable_plate(job, exists=os.path.exists):
+    """The plate to read: ``plate`` (the ingest hands over the source frames
+    so the MOV renders while the copy runs), else ``plate_project`` (the
+    project copy) when the source's first frame is gone - a delivery drive
+    unplugged, or a retry days later."""
+    def there(pattern):
+        try:
+            return exists(nuke_pattern(pattern) % job["first"])
+        except (TypeError, ValueError):
+            return exists(pattern)
+
+    plate, project = job.get("plate"), job.get("plate_project")
+    if project and plate and not there(plate) and there(project):
+        return project
+    return plate
+
+
 def token_values(job):
     """Every token: the slate fields plus the structural values."""
     values = dict(job.get("slate") or {})
@@ -881,6 +898,7 @@ def main(argv, nuke=None):
     no_upload = "--no-upload" in args
     sg_env = args[args.index("--sg-env") + 1] if "--sg-env" in args else None
     job = read_job(path)
+    job["plate"] = readable_plate(job)
     try:
         save_job(path, job, state="rendering", error=None, started=time.strftime("%H:%M:%S"))
         started = time.time()

@@ -20,6 +20,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 
 try:
@@ -101,6 +103,82 @@ def start_local(cmd, log_path, session=None, popen=subprocess.Popen, environ=Non
                      env=env, close_fds=True, start_new_session=True)
     finally:
         out.close()  # the child has its own handle
+
+
+class Stream(object):
+    """MOV jobs handed over while the ingest runs. ``add(job_path)`` is
+    thread-safe and returns True when the job was handed on; ``close()``
+    returns (where, message) like Dispatch.run. Local: ONE worker process
+    (``workers`` Nuke renders at a time) watches a spool folder, so plates
+    still being copied never hold up MOVs that are ready."""
+
+    def __init__(self, dispatch):
+        self.d = dispatch
+        self.lock = threading.Lock()
+        self.where, self.reason = (None, None)
+        self.count, self.failed, self.spool, self.batch = 0, 0, None, None
+        self.last_log = None
+        if not dispatch.s.get("nuke"):
+            self.reason = "MOVs NOT started: no Nuke executable (set review_nuke)"
+        else:
+            self.where, why = dispatch.where()
+            if self.where is None:
+                self.reason = "MOVs NOT started: " + why
+
+    def add(self, job_path):
+        with self.lock:
+            if self.where is None:
+                return False
+            if self.where == "deadline":
+                return self._submit(job_path)
+            if self.spool is None:
+                self._start_worker()
+            self.count += 1
+            review_worker.spool_add(self.spool, job_path, self.count)
+            return True
+
+    def _submit(self, path):
+        s = self.d.s
+        if self.batch is None:
+            self.batch = "%s ingest MOVs %s" % (s.get("project") or "", time.strftime("%Y-%m-%d %H:%M"))
+        try:
+            job_id = submit_deadline(s["deadlinecommand"], review_worker.read_job(path), path,
+                                     s.get("farm_nuke") or s["nuke"], s.get("nuke_args"), s["sg_env"],
+                                     self.batch, s.get("pool"), s.get("group"), runner=self.d.runner)
+            self.d.log("Deadline: %s -> job %s" % (os.path.basename(path), job_id))
+            self.count += 1
+            return True
+        except Exception as exc:
+            self.failed += 1
+            self.d.log("Deadline: %s NOT submitted: %s" % (os.path.basename(path), exc))
+            return False
+
+    def _start_worker(self):
+        s = self.d.s
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        folder = s.get("log_folder") or os.path.expanduser("~")
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+        self.spool = tempfile.mkdtemp(prefix="sx_review_spool_%s_" % stamp, dir=folder)
+        self.last_log = os.path.join(folder, "sx_review_%s.log" % stamp)
+        cmd = local_command(s.get("python") or find_python(), s["nuke"], s.get("nuke_args") or "-t",
+                            s.get("workers") or 4, []) + ["--spool", self.spool]
+        self.d.start_local(cmd, self.last_log)
+        self.d.last_log = self.last_log
+
+    def close(self):
+        with self.lock:
+            if self.spool:
+                review_worker.spool_close(self.spool)
+            if self.where is None:
+                return None, self.reason
+            if not self.count and not self.failed:
+                return self.where, "no MOV to render"
+            if self.where == "deadline":
+                return self.where, "%d MOV job(s) on Deadline (%s)%s" % (
+                    self.count, self.batch, ", %d failed to submit" % self.failed if self.failed else "")
+            return self.where, "%d MOV(s) rendered on this workstation as they were ready, %d at a " \
+                "time; log %s" % (self.count, self.d.s.get("workers") or 4, self.last_log)
 
 
 # -- Deadline ------------------------------------------------------------------------
@@ -190,6 +268,12 @@ class Dispatch(object):
         self.last_log = log_path
         return where, "%d MOV(s) rendering on this workstation, %d at a time; log %s" % (
             len(job_files), self.s.get("workers") or 4, log_path)
+
+    def stream(self):
+        """A Stream: MOV jobs are started one by one as the ingest writes them
+        (a local worker watching a spool folder, or one Deadline job each),
+        instead of all at the end."""
+        return Stream(self)
 
     def start_local(self, cmd, log_path):
         return start_local(cmd, log_path, self.s.get("session"), popen=self.popen)

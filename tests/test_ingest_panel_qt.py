@@ -192,6 +192,15 @@ def open_panel(mod, app):
     return panel
 
 
+def started_jobs(cmd):
+    """Job files of one started worker: on its command line, or handed to its
+    spool folder (the fast ingest streams them as they are written)."""
+    if "--spool" in cmd:
+        spool = cmd[cmd.index("--spool") + 1]
+        return [open(os.path.join(spool, n)).read() for n in sorted(os.listdir(spool)) if n.endswith(".add")]
+    return [a for a in cmd if a.endswith(".job.json")]
+
+
 def button(panel, text):
     hits = [b for b in panel.findChildren(QtWidgets.QPushButton) if b.text().startswith(text)]
     assert len(hits) == 1, "%r: %s" % (text, [b.text() for b in hits])
@@ -351,9 +360,12 @@ def test_drop_sheet_and_cut_list_then_fast_ingest_end_to_end(panel_mod, tmp_path
     folder = os.path.join(app.root, "Projects", "Plates", "EP_1", "STRM_E1_0020")   # source: _bg
     assert "STRM_E1_0020.1001.exr" in os.listdir(folder)
     assert all(p["path"]["local_path"].startswith(app.root) for p in sg.db["PublishedFile"])
-    assert len(panel_mod.started) == 1
-    jobs = [a for a in panel_mod.started[0] if a.endswith(".job.json")]
+    assert len(panel_mod.started) == 1                         # ONE worker for the whole run
+    cmd = panel_mod.started[0]
+    spool = cmd[cmd.index("--spool") + 1]                       # jobs handed over as they were written
+    jobs = [open(os.path.join(spool, n)).read() for n in sorted(os.listdir(spool)) if n.endswith(".add")]
     assert len(jobs) == 2 and all(os.path.isfile(j) for j in jobs)
+    assert os.path.isfile(os.path.join(spool, "CLOSED"))
 
     report = json.load(open(os.path.join(os.path.dirname(panel._last_report), "ingest_report.json")))
     assert (report["summary"]["plates"], report["summary"]["ingested"]) == (3, 2)
@@ -379,7 +391,9 @@ def test_full_hiero_export_path_hands_the_timeline_over(panel_mod, tmp_path, qap
                         lambda items, log: (calls.setdefault("built", list(items)) and ["seq"], []))
     monkeypatch.setattr(panel_mod.ingest, "run_ingest", lambda app, seqs, items=None, options=None:
                         calls.setdefault("ran", seqs) and calls.setdefault("items", items) and True)
-    panel = open_panel(panel_mod, FakeApp(tmp_path))
+    app = FakeApp(tmp_path)
+    app.settings["ingest_hiero_renders"] = True                # the old, all-Hiero export
+    panel = open_panel(panel_mod, app)
     panel._fast_box.setChecked(False)
     panel.add_paths([str(plates)])
     wait_qc(qapp, panel)
@@ -446,6 +460,7 @@ def test_hiero_export_path_moves_or_stops_on_plates_already_there(panel_mod, tmp
     plates = tmp_path / "plates"
     _plate(plates, "STRM_E1_0010")
     app = FakeApp(tmp_path)
+    app.settings["ingest_hiero_renders"] = True
     folder = os.path.join(app.root, "Projects", "Plates", "EP_1", "STRM_E1_0010")
     os.makedirs(folder)
     open(os.path.join(folder, "STRM_E1_0010.1001.exr"), "wb").write(b"other")
@@ -497,6 +512,7 @@ def test_edited_scope_reaches_the_slate_and_the_hiero_export(panel_mod, tmp_path
         w.writerow(["Shot", "EXR Path", "Scope of Work", "Shoot Location"])
         w.writerow(["STRM_E1_0010", str(plates / "EP_1" / "STRM_E1_0010"), "Remove rig", "Rooftop"])
     app = FakeApp(tmp_path)
+    app.settings["ingest_hiero_renders"] = True
     panel = open_panel(panel_mod, app)
     mime = QtCore.QMimeData()
     mime.setUrls([QtCore.QUrl.fromLocalFile(str(sheet))])
@@ -525,7 +541,7 @@ def test_edited_scope_reaches_the_slate_and_the_hiero_export(panel_mod, tmp_path
     panel._poll_fast()
     shot = app.shotgun.db["Shot"][0]
     assert shot["description"] == "Remove rig and wires"       # this FakeApp keeps review_scope_field: description
-    job = [a for a in panel_mod.started[-1] if a.endswith(".job.json")][0]
+    job = started_jobs(panel_mod.started[-1])[0]
     slate = panel_mod.review_job.read_job(job)["slate"]
     assert slate["SCOPE"] == "Remove rig and wires"
     assert slate["SHOOT_LOCATION"] == "Rooftop"                # a slate extra, not the plate column
@@ -544,7 +560,7 @@ def test_rerender_button_makes_the_mov_again_with_the_scope_production_wrote_lat
     wait(qapp, lambda: panel._fast["done"])
     panel._poll_fast()
     assert len(panel_mod.started) == 1
-    job_path = [a for a in panel_mod.started[0] if a.endswith(".job.json")][0]
+    job_path = started_jobs(panel_mod.started[0])[0]
     assert not panel_mod.review_job.read_job(job_path)["slate"].get("SCOPE")
 
     app.shotgun.db["Shot"][0]["sg_scope_of_work"] = "Remove the rig, keep the actor"   # written in the web app
@@ -561,3 +577,56 @@ def test_rerender_button_with_nothing_loaded_says_what_to_do(panel_mod, tmp_path
     panel = open_panel(panel_mod, FakeApp(tmp_path))
     button(panel, "Re-render MOVs").click()
     assert "load or highlight the shots" in log_text(panel) and panel._rerender_button.isEnabled()
+
+
+def test_hiero_path_runs_the_export_and_the_engine_at_the_same_time(panel_mod, tmp_path, qapp, monkeypatch):
+    """Fast ingest unticked (ingest_hiero_renders off): the timeline is built,
+    the engine makes the Shots, then the Hiero export WITHOUT its MOV / plate
+    copy tasks starts while the engine makes Versions, MOVs and plate copies."""
+    plates = tmp_path / "plates"
+    _plate(plates, "STRM_E3_0010")
+    _plate(plates, "STRM_E3_0020")
+    app = FakeApp(tmp_path)
+    calls = {}
+    monkeypatch.setattr(panel_mod.ingest_timeline, "build_sequences",
+                        lambda items, log: (calls.setdefault("built", [i.shot_code for i in items]) and ["seq"], []))
+
+    def run_ingest(app_, seqs, items=None, options=None, scripts_only=False):
+        calls["ran"] = (seqs, scripts_only, sorted(s["code"] for s in app.shotgun.db["Shot"]))
+        return True
+
+    monkeypatch.setattr(panel_mod.ingest, "run_ingest", run_ingest)
+    panel = open_panel(panel_mod, app)
+    panel._fast_box.setChecked(False)
+    panel.add_paths([str(plates)])
+    wait_qc(qapp, panel)
+    button(panel, "Ingest").click()
+    assert calls["built"] == ["STRM_E3_0010", "STRM_E3_0020"]
+    wait(qapp, lambda: panel._fast["done"])
+    panel._poll_fast()
+    seqs, scripts_only, shots_then = calls["ran"]
+    assert seqs == ["seq"] and scripts_only is True
+    assert shots_then == ["STRM_E3_0010", "STRM_E3_0020"]        # never before the Shots exist
+    sg = app.shotgun
+    assert len(sg.db["Version"]) == 2 and len(sg.db["PublishedFile"]) == 2
+    assert sg.db["Cut"] == []                                     # the Hiero export makes the Cut
+    assert len(started_jobs(panel_mod.started[0])) == 2            # MOVs streamed to one worker
+    assert "Hiero export (Shots, comp scripts, Cut) started" in log_text(panel)
+
+
+def test_hiero_export_waits_until_the_shots_exist(panel_mod, tmp_path, qapp, monkeypatch):
+    """Started from the poll (main thread) only once the engine says the
+    Shots are made: an earlier start would let Hiero create duplicates."""
+    started = []
+    monkeypatch.setattr(panel_mod.ingest, "run_ingest",
+                        lambda app, seqs, items=None, options=None, scripts_only=False: started.append(seqs) or True)
+    panel = open_panel(panel_mod, FakeApp(tmp_path))
+    panel._todo = []
+    panel._fast = {"done": False, "jobs": {}, "message": None, "started": time.time(),
+                   "hiero": ["seq"], "options": None, "shots_ready": False, "hiero_started": False}
+    panel._poll_fast()
+    assert started == []
+    panel._fast["shots_ready"] = True
+    panel._poll_fast()
+    panel._poll_fast()
+    assert started == [["seq"]]                                    # once

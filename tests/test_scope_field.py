@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from exr_fixture import write_sequence  # noqa: E402
 from test_fast_ingest import FakeSG  # noqa: E402
-from test_headless_ingest import Session, cli  # noqa: E402,F401
+from test_headless_ingest import Session, cli, jobs_of  # noqa: E402,F401
 
 # storm's Shot fields on osvfx (16 Nov 2026), without sg_scope_of_work
 STORM_SHOT_FIELDS = """addressings_cc assets cached_display_name code created_at created_by cut_duration
@@ -49,7 +49,7 @@ def run(cli, tmp_path, rows, header=("Sequence", "Shot", "Scope of Work", "EXR P
     code = cli.main(["run", "--project", "storm", "--sheet", str(sheet), "--report", str(report_dir)],
                     connect=lambda: session)
     report = json.load(open(report_dir / "ingest_report.json"))
-    jobs = [json.load(open(a)) for a in cli.started[-1] if a.endswith(".job.json")] if cli.started else []
+    jobs = [json.load(open(a)) for a in jobs_of(cli.started[-1])] if cli.started else []
     return sg, code, report, jobs
 
 

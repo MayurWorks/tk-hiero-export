@@ -562,3 +562,17 @@ def test_upload_proxy_setting_reaches_the_job_settings():
     import ingest_service
     assert ingest_service.review_settings({"review_upload_proxy": "none"}.get)["upload_proxy"] == "none"
     assert ingest_service.review_settings({}.get)["upload_proxy"] == "h264"      # the default
+
+
+def test_main_renders_from_the_project_copy_when_the_source_is_gone(rr, tmp_path, monkeypatch):
+    """The ingest hands the MOV over with the source frames; a retry after the
+    delivery drive is gone reads the project copy instead."""
+    copy = tmp_path / "Plates"
+    copy.mkdir()
+    (copy / "STRM_E6_1450.1001.exr").write_bytes(b"x")
+    monkeypatch.setattr(rr, "connect", lambda job, sg_env=None: _SG())
+    path, job = _job(tmp_path, plate="/gone/drive/A003.####.exr",
+                     plate_project=str(copy / "STRM_E6_1450.%04d.exr"))
+    nuke = FakeNuke()
+    assert rr.main([path], nuke=nuke) == 0
+    assert nuke.toNode("PlateRead")["file"].value() == str(copy / "STRM_E6_1450.%04d.exr")

@@ -31,6 +31,15 @@ FCM: NON-DROP FRAME
 """
 
 
+def jobs_of(cmd):
+    """The job files of one started review worker: on its command line, or
+    streamed into its spool folder (one *.add file per job)."""
+    if "--spool" in cmd:
+        spool = cmd[cmd.index("--spool") + 1]
+        return [open(os.path.join(spool, n)).read() for n in sorted(os.listdir(spool)) if n.endswith(".add")]
+    return [a for a in cmd if a.endswith(".job.json")]
+
+
 @pytest.fixture
 def cli(monkeypatch):
     if PKG not in sys.path:
@@ -149,7 +158,10 @@ def test_run_sheet_plus_edl_with_qc_cut_and_report(cli, tmp_path):
     cut = sg.db["Cut"][0]
     assert "cut.edl" in cut["code"]
     assert [c["code"] for c in sg.db["CutItem"]] == ["STRM_E1_0010", "STRM_E1_0020"]
-    assert len(cli.started) == 1 and len([a for a in cli.started[0] if a.endswith(".job.json")]) == 2
+    cmd = cli.started[0]                                         # one worker, jobs streamed to its spool
+    spool = cmd[cmd.index("--spool") + 1]
+    assert len(cli.started) == 1 and len([n for n in os.listdir(spool) if n.endswith(".add")]) == 2
+    assert os.path.isfile(os.path.join(spool, "CLOSED"))
     html = open(report / "ingest_report.html").read()
     assert "In the cut, but no plate here" in html and "cut short" in html
     # plates copied into the project under the shot's own name (the source was STRM_E1_0020_bg)

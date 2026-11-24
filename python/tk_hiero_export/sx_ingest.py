@@ -150,13 +150,16 @@ def ingest(session, sheet=None, cut=None, plates=(), plate_roots=(), dry_run=Fal
         config = service.fast_config(get, session.get_template, options, session.core, human,
                                      tk_templates)
         config["fps"] = expect.get("fps") or get("ingest_edit_fps") or 24
+        stream = None
+        if movs:  # each MOV starts as soon as its job is written, while plates still copy
+            stream = review_dispatch.Dispatch(service.dispatch_settings(
+                get, session.serialized_user(), project_name=project.get("name")), log=say).stream()
         results = service.run_fast(todo, sg, session.tk, session.sgtk, project, config, human, Log(),
                                    progress=lambda r: say("%s %s: %s" % (
-                                       "ok " if r.ok else "FAIL", r.item.shot_code, r.message)))
-        if movs:
-            dispatch = review_dispatch.Dispatch(service.dispatch_settings(
-                get, session.serialized_user(), project_name=project.get("name")), log=say)
-            _where, dispatch_message = service.dispatch_movs(results, dispatch)
+                                       "ok " if r.ok else "FAIL", r.item.shot_code, r.message)),
+                                   mov_sink=stream.add if stream else None)
+        if stream:
+            _where, dispatch_message = stream.close()
             say("review MOVs: %s" % dispatch_message)
 
     report = ingest_report.build(title, items, results, blocked, problems, unmatched, cut_list,

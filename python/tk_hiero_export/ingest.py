@@ -14,6 +14,7 @@
 # hiero is only imported inside the functions that need it so the gathering
 # logic can be unit tested with plain fake objects.
 
+import contextlib
 import datetime
 import os
 import re
@@ -522,7 +523,7 @@ def ensure_preset(app):
     return preset
 
 
-def run_ingest(app, hiero_sequences, items=None, options=None):
+def run_ingest(app, hiero_sequences, items=None, options=None, scripts_only=False):
     """Run the ingest preset on one or more Hiero sequences, no export dialog.
     The gate runs inside ShotgunShotProcessor.startProcessing, so a bad
     timeline is stopped there with a readable report. ``items`` (plan items
@@ -539,8 +540,10 @@ def run_ingest(app, hiero_sequences, items=None, options=None):
             app.log_info("Ingest preset: tag '%s' -> %s" % (tag, value))
     app.log_info("Ingesting %s with preset '%s'" % (
         ", ".join("'%s'" % s.name() for s in hiero_sequences), preset.name()))
+    light = options_mod.scripts_only(properties, app.log_info) if scripts_only \
+        else contextlib.nullcontext()
     try:
-        with options_mod.run_overrides(
+        with light, options_mod.run_overrides(
             properties, options or options_mod.RunOptions(), app.log_warning
         ) as changed:
             if changed:

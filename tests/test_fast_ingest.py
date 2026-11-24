@@ -174,7 +174,7 @@ def run(mods, tmp_path, monkeypatch):
 
     monkeypatch.setattr(mods.fast.pp, "register_plate_publish", publish)
 
-    def go(items, sg=None, tk=None, **config):
+    def go(items, sg=None, tk=None, run_kwargs=None, **config):
         sg = sg or FakeSG()
         tk = tk or FakeTK(sg)
         cfg = {"plate_type": "Plate", "mov_template": FakeTemplate(),
@@ -185,7 +185,7 @@ def run(mods, tmp_path, monkeypatch):
         cfg.update(config)
         engine = mods.fast.FastIngest(sg, tk, None, {"type": "Project", "id": 93, "name": "storm"},
                                       cfg, user={"type": "HumanUser", "id": 88, "name": "Open Slate"})
-        return engine.run(items), sg, tk
+        return engine.run(items, **(run_kwargs or {})), sg, tk
 
     return go
 
@@ -211,12 +211,13 @@ def test_new_shots_are_made_in_batches_with_folders_in_one_call(mods, tmp_path, 
     assert [s["code"] for s in sg.db["Sequence"]] == ["EP_6", "EP_7"]
     assert len(tk.folder_calls) == 1 and len(tk.folder_calls[0]) == 3
     assert ("batch", 3) in sg.calls  # the three Shots in one request
-    version = sg.db["Version"][0]
+    version = [v for v in sg.db["Version"] if v["entity"]["id"] == shots["STRM_E6_1450"]["id"]][0]
     assert version["sg_path_to_frames"].endswith("STRM_E6_1450.%04d.exr")
     assert version["sg_movie_has_slate"] and version["user"]["id"] == 88
     assert version["code"] == "STR_scEP_6_STRM_E6_1450_reference_p001"
-    plate = sg.db["PublishedFile"][0]
+    plate = [p for p in sg.db["PublishedFile"] if p["entity"]["id"] == shots["STRM_E6_1450"]["id"]][0]
     assert plate["version"]["id"] == version["id"]
+    assert version["published_files"] == [{"type": "PublishedFile", "id": plate["id"]}]
     assert len(sg.db["Cut"]) == 2 and sg.db["Cut"][0]["sg_cut_type"] == "Ingest"
     items_ep6 = [c for c in sg.db["CutItem"] if c["cut"]["id"] == sg.db["Cut"][0]["id"]]
     assert [(c["edit_in"], c["edit_out"]) for c in items_ep6] == [(1, 69), (70, 138)]
@@ -531,7 +532,10 @@ def test_plate_is_copied_into_the_project_named_after_the_shot(mods, tmp_path, r
     assert version["description"] == "Plate ingest"
     assert "plate copied to" in r.message and "STRM_E3_0214.####.exr (10 frames" in r.message
     job = mods.job.read_job(r.job)
-    assert job["plate"] == dest and job["mov"].endswith(os.path.join("mov", "HD", "STRM_E3_0214.mov"))
+    # the MOV renders from the source frames while the copy runs; the project
+    # copy is its fallback if the source is gone by then
+    assert job["plate"] == item.sequence.pattern and job["plate_project"] == dest
+    assert job["mov"].endswith(os.path.join("mov", "HD", "STRM_E3_0214.mov"))
 
 
 def test_the_same_plate_again_is_not_copied_twice(mods, tmp_path, run):
@@ -585,6 +589,8 @@ def test_copy_can_renumber_to_a_start_frame(mods, tmp_path, run):
     assert (shot["sg_head_in"], shot["sg_cut_in"], shot["sg_cut_out"], shot["sg_tail_out"]) == \
         (1001, 1009, 1077, 1085)
     assert sg.db["Version"][0]["sg_first_frame"] == 1001
+    job = mods.job.read_job(results[0].job)                 # renumbered: the MOV reads the copy
+    assert job["plate"].endswith("STRM_E3_0214.%04d.exr") and "plate_project" not in job
 
 
 def test_a_failed_copy_leaves_nothing_half_done(mods, tmp_path, run, monkeypatch):
@@ -599,9 +605,12 @@ def test_a_failed_copy_leaves_nothing_half_done(mods, tmp_path, run, monkeypatch
     monkeypatch.setattr(mods.fast.shutil, "copyfile", flaky)
     results, sg, tk = run([_source(mods, tmp_path, "STRM_E3_0214", "clip")], **cfg)
     assert not results[0].ok and "No space left on device" in results[0].message
+    assert "run the ingest again to copy the plate" in results[0].message
     folder = _plate_folder(root, "STRM_E3_0214")
-    assert os.listdir(folder) == []                                        # no frames, no staging
-    assert not sg.db["PublishedFile"] and not sg.db["Version"]
+    assert os.listdir(folder) == ["mov"]                                   # no frames, no staging
+    assert not sg.db["PublishedFile"]                                       # no plate published
+    # the Version and its MOV (from the source frames) were already under way
+    assert len(sg.db["Version"]) == 1 and results[0].job
 
 
 def test_a_plate_already_at_its_project_path_is_published_where_it_is(mods, tmp_path, run):

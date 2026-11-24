@@ -8,6 +8,12 @@ in its own Nuke terminal process (render_review.py), which also uploads the
 MOV to its Version.
 
     python3 review_worker.py --nuke /apps/.../Nuke15.2 --workers 4 JOB.job.json ...
+    python3 review_worker.py --nuke /apps/.../Nuke15.2 --workers 4 --spool DIR
+
+With --spool the worker renders jobs as they are handed to it while the ingest
+is still running (each ``*.add`` file in DIR names one job file), and stops
+once DIR has a ``CLOSED`` file and every job it took is finished - so the
+first MOVs render while later plates are still being copied.
 
 Plain Python 3 standard library: it runs with the system python3, never
 with Hiero's Python. Each job's Nuke output goes to <job>.render.log next to
@@ -131,21 +137,82 @@ def run_one(path, nuke, flags, extra, runner=subprocess.run, environ=None):
     return False
 
 
+SPOOL_CLOSED = "CLOSED"
+SPOOL_IDLE_S = 2 * 3600  # an ingest that never closes its spool (Hiero quit): give up
+
+
+def spool_add(folder, job_path, number):
+    """Hand ``job_path`` to the worker watching ``folder`` (atomic: the worker
+    never reads a half-written file)."""
+    name = os.path.join(folder, "%06d.add" % number)
+    with open(name + ".tmp", "w") as handle:
+        handle.write(job_path)
+    os.replace(name + ".tmp", name)
+    return name
+
+
+def spool_close(folder):
+    with open(os.path.join(folder, SPOOL_CLOSED), "w") as handle:
+        handle.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def spool_jobs(folder, run, workers, poll=1.0, idle=SPOOL_IDLE_S, sleep=time.sleep, clock=time.time):
+    """Render the jobs handed to ``folder`` as they come, ``workers`` at a
+    time, until it is closed and they are all finished. ``run(path)`` renders
+    one job and returns True when it is done. Returns [result, ...] in the
+    order the jobs were taken."""
+    futures, last_activity = [], clock()
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        while True:
+            names = sorted(n for n in os.listdir(folder) if n.endswith(".add"))
+            for name in names:
+                taken = os.path.join(folder, name[:-4] + ".taken")
+                try:
+                    os.replace(os.path.join(folder, name), taken)  # claim it
+                    with open(taken) as handle:
+                        path = handle.read().strip()
+                except OSError:
+                    continue
+                log("review worker: job %s" % os.path.basename(path))
+                futures.append(pool.submit(run, path))
+                last_activity = clock()
+            running = [f for f in futures if not f.done()]
+            if running:
+                last_activity = clock()
+            closed = os.path.exists(os.path.join(folder, SPOOL_CLOSED))
+            if not names and not running and (closed or clock() - last_activity > idle):
+                if not closed:
+                    log("review worker: no new job for %ds and the ingest never closed: stopping" % idle)
+                break
+            sleep(poll)
+    return [f.result() for f in futures]
+
+
 def main(argv=None, runner=subprocess.run, environ=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("jobs", nargs="+")
+    parser.add_argument("jobs", nargs="*")
+    parser.add_argument("--spool", help="render the jobs handed to this folder as they come")
     parser.add_argument("--nuke", required=True)
     parser.add_argument("--nuke-args", default="-t")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--sg-env")
     args = parser.parse_args(argv)
 
+    if not args.jobs and not args.spool:
+        parser.error("give job files or --spool")
     flags = nuke_flags(args.nuke_args)
     extra = ["--sg-env", args.sg_env] if args.sg_env else []
-    log("review worker: %d job(s), %d at a time, %s" % (len(args.jobs), args.workers, args.nuke))
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
-        results = list(pool.map(
-            lambda p: run_one(p, args.nuke, flags, extra, runner, environ), args.jobs))
+
+    def one(path):
+        return run_one(path, args.nuke, flags, extra, runner, environ)
+
+    if args.spool:
+        log("review worker: spool %s, %d at a time, %s" % (args.spool, args.workers, args.nuke))
+        results = spool_jobs(args.spool, one, args.workers)
+    else:
+        log("review worker: %d job(s), %d at a time, %s" % (len(args.jobs), args.workers, args.nuke))
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+            results = list(pool.map(one, args.jobs))
     failed = results.count(False)
     log("review worker: %d done, %d failed" % (len(results) - failed, failed))
     return 1 if failed else 0

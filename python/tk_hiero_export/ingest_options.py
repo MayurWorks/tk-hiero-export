@@ -257,6 +257,38 @@ def _overrides(properties, options):
     return wanted
 
 
+# Export tasks the panel's parallel engine does instead of the Hiero export
+# (ingest_hiero_renders off): the review MOV transcode and the plate copy.
+HEAVY_PRESETS = ("ShotgunTranscodePreset", "ShotgunCopyPlatePreset", "CopyPreset")
+
+
+def scripts_only_template(template):
+    """The export template without the heavy tasks: what is left is the Shot
+    updater (inside the processor), the Nuke comp script and anything a
+    studio added."""
+    return tuple(entry for entry in (template or ())
+                 if type(entry[1]).__name__ not in HEAVY_PRESETS)
+
+
+@contextlib.contextmanager
+def scripts_only(properties, log=None):
+    """For the block, the preset exports without the heavy tasks; the saved
+    preset is unchanged afterwards."""
+    template = properties.get("exportTemplate")
+    if template is None:
+        yield False
+        return
+    light = scripts_only_template(template)
+    properties["exportTemplate"] = light
+    if log:
+        log("Hiero export: %d of %d task(s) (MOV and plate copy run in parallel in the panel)"
+            % (len(light), len(template)))
+    try:
+        yield True
+    finally:
+        properties["exportTemplate"] = template
+
+
 @contextlib.contextmanager
 def run_overrides(properties, options, log=None):
     """

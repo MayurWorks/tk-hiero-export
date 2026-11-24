@@ -97,6 +97,17 @@ The columns the ingest reads (Shot, plate path, Sequence, Status, Handles, Cutâ€
 - **Panel:** **Load shot sheetâ€¦** (or drop the file on the panel), check the rows, then ingest. Tick *Dry run (preview only)* first to see what would happen.
 - **Headless:** `sx-ingest run --project storm --sheet shots.xlsx [--dry-run]`.
 
+## Parallel ingest
+Steps that do not depend on each other run at the same time:
+
+1. **Sequences and Shots** in ShotGrid, in batches. Every later step needs them, so they come first (seconds).
+2. Then **`ingest_parallel_shots` shots at once** (default 3), each: the **Version**, then its **review MOV job**, handed to the renderer at once and rendering *from the source frames* **while** the plate is **copied**; then the plate **PublishedFile**, linked to the Version. Copy threads (`ingest_copy_workers`, 8) are shared between those shots, at least 2 each.
+3. The **Cut**.
+
+The MOVs go to **one** background worker that takes jobs as they are written (a spool folder; `review_workers` Nuke renders at a time), or to Deadline one job each, so the first MOV renders while later plates are still copying. A MOV job carries the project copy too (`plate_project`): a retry after the delivery drive is gone reads that. A copy that renumbers (Start frame) renders its MOV from the copy, after it. Plates used in place are registered before their Version (no Version without a plate).
+
+**Hiero export path** (Fast ingest unticked): the Hiero export only does what needs Hiero - the Shot updates in timeline order, the comp scripts and the Cut - and starts as soon as the Shots exist; the MOVs (with the Netflix slate) and plate copies run in the parallel engine at the same time. `ingest_hiero_renders: true` gives back the old export where Hiero transcodes and copies one task after the other.
+
 ## Faster MOV upload
 A ProRes 4444 12-bit review MOV is hundreds of MB per shot, and ShotGrid transcodes whatever it receives for the web anyway. The review render therefore writes a second, small H.264 file (`<Shot>_h264.mov`, same slate and burn-ins) in the same Nuke pass, and uploads that to the Version; the ProRes master stays in `mov/HD/` and is the Version's Path to Movie. A dropped upload is retried (3 tries). The job file and the log carry `render_seconds`, `upload_seconds`, `upload_mb` and MB/s, so the slow part is measured, not guessed. `review_upload_proxy: none` uploads the master as before; no proxy is made when `review_codec` is already h264 or a studio slate `.nk` writes the MOV. Applies to the fast ingest, Re-render MOVs and Send to Review from Nuke.
 
